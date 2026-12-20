@@ -4,6 +4,7 @@ Painel e widgets para iPhone, feitos no [Scriptable](https://scriptable.app), qu
 
 - status de serviços online (Cloudflare, GitHub, OpenAI, Slack, AWS, Google Cloud e outros);
 - ambiente Microsoft: Azure, Azure DevOps, Teams e Microsoft 365;
+- serviços do Brasil (bancos, Pix/Banco Central, operadoras, WhatsApp, Instagram, streaming, jogos, compras e gov.br), com tempo de resposta e linha do tempo do dia;
 - SEFAZ (NF-e) por estado, com a linha do tempo das quedas do dia e os avisos recentes (abertos e resolvidos);
 - notícias de tecnologia do Brasil e de fora (IA, big techs, chips, nuvem, segurança, Tesla/SpaceX), com resumo traduzido e foto;
 - alertas por notificação, configuráveis.
@@ -60,7 +61,8 @@ O iPhone só roda o Monitor quando o iOS deixa. Para avisar na hora, o próprio 
 - Usa o mesmo `monitor.js`, no modo automático. Teams e Microsoft 365 ficam de fora (as credenciais ficam só no Chaveiro do iPhone).
 - O histórico entre as verificações fica no ramo `estado`, sobrescrito a cada rodada.
 - O que avisar fica em `servidor/config.json` (mesmas opções da aba Alertas; estado da SEFAZ em `uf`).
-- O GitHub pode atrasar alguns minutos nos horários de pico. Para não parar depois de 60 dias sem commits, o fluxo se reativa uma vez por dia.
+- Serviços do Brasil também avisam. Para não alarmar por uma falha isolada, a queda só vira push depois de 2 verificações seguidas sem resposta (cada uma com 3 tentativas). Sites que não respondem a quem está fora do Brasil, como o da Caixa, ficam sem alerta pelo GitHub; o iPhone continua conferindo.
+- O GitHub não garante o horário: nos picos atrasa, e em fluxos novos as rodadas agendadas podem vir bem espaçadas nos primeiros dias. Para não parar depois de 60 dias sem commits, o fluxo se reativa uma vez por dia.
 
 Configurar (uma vez):
 1. No app Bark, copie a chave: é o trecho depois de `https://api.day.app/` no exemplo que o app mostra.
@@ -82,6 +84,19 @@ A automação antiga com **Abrir URLs** (`scriptable:///run/Monitor?acao=auto`) 
 ### Painel aberto
 
 Com o painel aberto, ele lê tudo de novo sozinho a cada 1 minuto (as notícias a cada 5 minutos), mantendo a aba, a rolagem e o que estava aberto. Se você estiver tocando na tela ou digitando, espera a próxima volta. Para mudar o intervalo, altere `autoAtualizarSeg` no `monitor.js` (0 desliga).
+
+### Serviços do Brasil
+
+A aba **Brasil** acompanha 25 serviços que não publicam página de status: Caixa, Banco do Brasil, Itaú, Bradesco, Santander, Nubank, Inter, PicPay, Mercado Pago, Banco Central, Vivo, Claro, TIM, WhatsApp, Instagram, YouTube, Netflix, Spotify, Steam, Roblox, Mercado Livre, iFood, Shopee, gov.br e e-CAC.
+
+- **Como mede:** verificação ativa. O Monitor pede só o cabeçalho da página (HEAD, quase sem dados) e anota se o site respondeu e em quanto tempo. **No ar** = respondeu (mesmo com bloqueio de robô, 403). **Lento** = demorou 3x o normal daquele site e mais de 3 s. **Fora** = sem resposta ou erro 5xx. Não são relatos de usuários: uma falha só no aplicativo (login, Pix, mensagens) pode não aparecer. Por isso cada serviço tem o botão **Relatos no DownBrief**, e o topo da aba leva ao **Downdetector**.
+- **Linha do tempo:** cada serviço mostra a faixa do dia (verde, amarelo, vermelho, cinza sem leitura). Tocando, abre a faixa grande com as horas, as quedas do dia com duração, o tempo de resposta e o normal do site.
+- **Cuidados contra alarme falso:** site que nunca respondeu daquele aparelho fica "sem leitura", e não "fora". Se quase todos falham juntos, o problema é a internet de quem verifica, e nada é marcado como fora. No iPhone, uma falha rápida é conferida de novo na hora.
+- A lista fica em `SERVICES` no `monitor.js` (tipo `ativo`), e os limites em `ativoLentoMinMs` e `ativoLentoFator`.
+
+### Linha do tempo com o GitHub
+
+As linhas do tempo (serviços, Brasil e SEFAZ) juntam as leituras do próprio iPhone (app, widget, Atalhos) com as do servidor do GitHub, que verifica tudo de ~15 em ~15 min e guarda no ramo `estado` do repositório. O painel baixa esse arquivo no máximo a cada 5 min (o widget a cada 15), compactado. Leituras "sem leitura" do servidor ficam de fora, porque alguns sites (como o da Caixa) não respondem a quem está fora do Brasil. Para desligar, deixe `repositorio: ""` no `monitor.js`.
 
 ### Notícias tech
 

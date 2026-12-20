@@ -16,10 +16,14 @@
 //     SC            → mostra a SEFAZ de SC
 //     SC sefaz      → widget focado só na SEFAZ
 //     servicos      → widget focado só nos serviços
-// • Linha do tempo da SEFAZ: é montada com as leituras que o
-//   próprio app e o widget fazem ao longo do dia (o portal da
-//   NF-e só mostra o status do momento). Quanto mais o widget
-//   atualiza, mais completa fica a linha.
+// • Linha do tempo da SEFAZ e dos serviços: é montada com as
+//   leituras que o próprio app e o widget fazem ao longo do dia
+//   (o portal da NF-e só mostra o status do momento), somadas às
+//   do servidor do GitHub (ramo "estado" do repositório), que lê
+//   tudo a cada ~15 min.
+// • Aba Brasil: bancos, operadoras, apps e governo. Não há API
+//   pública de status para eles, então o app confere se o site
+//   responde e em quanto tempo (verificação ativa).
 // • Atalhos (opcional, para ler mesmo sem abrir nada):
 //   automação pessoal → "Abrir URLs" ou "Run Script" com
 //   scriptable:///run/NOME_DO_SCRIPT?acao=auto
@@ -32,7 +36,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.5.0";
+const VERSION = "4.6.0";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -56,7 +60,15 @@ const CONFIG = {
   // AWS: regiões que contam para o status (eventos de outras regiões aparecem só como informação).
   // Eventos globais sempre contam. us-east-1 entra porque vários serviços globais dependem dela.
   awsRegioes: ["sa-east-1", "us-east-1"],
-  noticiasACada: 5         // no automático, notícias a cada N rodadas
+  noticiasACada: 5,        // no automático, notícias a cada N rodadas
+  // Serviços do Brasil (verificação ativa: o site respondeu e em quanto tempo)
+  ativoLentoMinMs: 3000,   // abaixo disso nunca conta como lento
+  ativoLentoFator: 3,      // lento = 3x o tempo normal do próprio site
+  // linha do tempo: soma as leituras do servidor do GitHub (servidor/rodar.js)
+  repositorio: "ldavu/bignews", // "" desliga
+  ramoEstado: "estado",
+  historicoServidorMin: 5, // painel aberto: baixa de novo no máximo a cada N min
+  historicoServidorWidgetMin: 15 // widget: no máximo a cada N min (economiza dados)
 };
 
 const UA_APP = "MonitorDeServicos-iOS/" + VERSION;
@@ -67,8 +79,10 @@ const UA_NAVEGADOR =
 
 // ------------------------------------------------------------
 // CATÁLOGO DE SERVIÇOS
-// type: statuspage | slack | gcp | heroku | aws | link
+// type: statuspage | slack | gcp | heroku | aws | link | ativo
 // heavy: resposta grande, o widget usa o último valor salvo
+// ativo: sem API de status; confere se o site responde (url) e o tempo.
+//        db = página do serviço no DownBrief (relatos de usuários)
 // ------------------------------------------------------------
 
 const SERVICES = [
@@ -112,7 +126,35 @@ const SERVICES = [
   { name: "Microsoft Teams", category: "Comunicação Microsoft", group: "Microsoft", domain: "teams.microsoft.com", type: "m365",
     m365: "teams", page: "https://status.cloud.microsoft/" },
   { name: "Microsoft 365", category: "Outlook, SharePoint, OneDrive…", group: "Microsoft", domain: "microsoft.com", type: "m365",
-    m365: "resto", page: "https://status.cloud.microsoft/" }
+    m365: "resto", page: "https://status.cloud.microsoft/" },
+  // ---------- Brasil (verificação ativa dos sites) ----------
+  ...[
+    ["Caixa", "Bancos e pagamentos", "caixa.gov.br", "https://www.caixa.gov.br/", "caixa-economica-federal"],
+    ["Banco do Brasil", "Bancos e pagamentos", "bb.com.br", "https://www.bb.com.br/", "banco-do-brasil"],
+    ["Itaú", "Bancos e pagamentos", "itau.com.br", "https://www.itau.com.br/", "itau"],
+    ["Bradesco", "Bancos e pagamentos", "bradesco.com.br", "https://banco.bradesco/", "bradesco"],
+    ["Santander", "Bancos e pagamentos", "santander.com.br", "https://www.santander.com.br/", "santander"],
+    ["Nubank", "Bancos e pagamentos", "nubank.com.br", "https://nubank.com.br/", "nubank"],
+    ["Inter", "Bancos e pagamentos", "inter.co", "https://inter.co/", "banco-inter"],
+    ["PicPay", "Bancos e pagamentos", "picpay.com", "https://picpay.com/", "picpay"],
+    ["Mercado Pago", "Bancos e pagamentos", "mercadopago.com.br", "https://www.mercadopago.com.br/", null],
+    ["Banco Central", "Bancos e pagamentos", "bcb.gov.br", "https://www.bcb.gov.br/", "pix-banco-central", "Relatos do Pix no DownBrief"],
+    ["Vivo", "Operadoras", "vivo.com.br", "https://www.vivo.com.br/", "vivo"],
+    ["Claro", "Operadoras", "claro.com.br", "https://www.claro.com.br/", "claro"],
+    ["TIM", "Operadoras", "tim.com.br", "https://www.tim.com.br/", "tim"],
+    ["WhatsApp", "Redes e mensagens", "whatsapp.com", "https://web.whatsapp.com/", "whatsapp"],
+    ["Instagram", "Redes e mensagens", "instagram.com", "https://www.instagram.com/", "instagram"],
+    ["YouTube", "Streaming e jogos", "youtube.com", "https://www.youtube.com/", "youtube"],
+    ["Netflix", "Streaming e jogos", "netflix.com", "https://www.netflix.com/", "netflix"],
+    ["Spotify", "Streaming e jogos", "spotify.com", "https://open.spotify.com/", "spotify"],
+    ["Steam", "Streaming e jogos", "steampowered.com", "https://store.steampowered.com/", "steam"],
+    ["Roblox", "Streaming e jogos", "roblox.com", "https://www.roblox.com/", "roblox"],
+    ["Mercado Livre", "Compras e delivery", "mercadolivre.com.br", "https://www.mercadolivre.com.br/", "mercado-livre"],
+    ["iFood", "Compras e delivery", "ifood.com.br", "https://www.ifood.com.br/", "ifood"],
+    ["Shopee", "Compras e delivery", "shopee.com.br", "https://shopee.com.br/", "shopee"],
+    ["gov.br", "Governo", "gov.br", "https://www.gov.br/", "govbr"],
+    ["e-CAC (Receita)", "Governo", "receita.fazenda.gov.br", "https://cav.receita.fazenda.gov.br/autenticacao/login", "ecac"]
+  ].map(([name, category, domain, url, db, dbTexto]) => ({ name, category, group: "Brasil", domain, type: "ativo", url, page: url, db, dbTexto }))
 ];
 
 // ------------------------------------------------------------
@@ -874,8 +916,173 @@ async function configurarM365() {
   return true;
 }
 
+// ------------------------------------------------------------
+// SERVIÇOS DO BRASIL — verificação ativa
+// Bancos, operadoras e apps não publicam status. O app pede só o
+// cabeçalho da página (HEAD, quase sem dados) e anota se o site
+// respondeu e em quanto tempo. Não são relatos de usuários.
+// ------------------------------------------------------------
+
+let MODO_SERVIDOR = false; // true no GitHub (servidor/rodar.js): confirma quedas e insiste mais
+let ATIVOS = null;         // tempos e falhas de cada site, por aparelho (ativos.json)
+
+function statsAtivo(nome) {
+  if (!ATIVOS) ATIVOS = lerJSON("ativos.json", {});
+  if (!ATIVOS[nome]) ATIVOS[nome] = { amostras: [], oks: 0, falhas: 0, falhaDesde: null };
+  return ATIVOS[nome];
+}
+
+function mediana(v) {
+  const a = v.slice().sort((x, y) => x - y);
+  return a.length ? a[Math.floor(a.length / 2)] : 0;
+}
+
+function pausa(ms) {
+  if (typeof setTimeout === "function") return new Promise(r => setTimeout(r, ms));
+  if (typeof Timer !== "undefined" && Timer.schedule) return new Promise(r => Timer.schedule(ms, false, r));
+  return Promise.resolve();
+}
+
+function valorCabecalho(h, nome) {
+  for (const k of Object.keys(h || {})) if (k.toLowerCase() === nome) return String(h[k]);
+  return "";
+}
+
+function segundosTexto(ms) {
+  return ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(1).replace(".", ",") + " s";
+}
+
+// o site respondeu, mas a cadeia de certificados veio incompleta: está no ar (aqui só importa se responde)
+const ERRO_CERTIFICADO = /certific|UNABLE_TO_VERIFY|ISSUER_CERT|SELF_SIGNED|CERT_/i;
+
+async function checarSite(url, timeoutSeg) {
+  const req = new Request(url);
+  req.method = "HEAD";
+  req.timeoutInterval = timeoutSeg;
+  req.headers = { "User-Agent": UA_NAVEGADOR, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "pt-BR,pt;q=0.9" };
+  const t0 = Date.now();
+  try {
+    await req.load();
+    const ms = Date.now() - t0;
+    const codigo = (req.response && req.response.statusCode) || 0;
+    // 5xx = o site está com problema; desafio anti-robô da Cloudflare não conta
+    const desafio = valorCabecalho(req.response && req.response.headers, "cf-mitigated").toLowerCase() === "challenge";
+    if (codigo >= 500 && !desafio) return { ok: false, ms, codigo, erro: "Erro " + codigo + " no site" };
+    return { ok: true, ms, codigo };
+  } catch (e) {
+    const ms = Date.now() - t0;
+    const msg = String((e && e.message) || e);
+    if (ERRO_CERTIFICADO.test(msg)) return { ok: true, ms, codigo: 0, certificado: true };
+    const esgotou = /timed? ?out|timeout|tempo esgotado/i.test(msg) || ms >= timeoutSeg * 1000 - 300;
+    return { ok: false, ms, codigo: 0, esgotou, erro: esgotou ? "Sem resposta em " + Math.round(timeoutSeg) + " s" : "Falha de conexão", detalhe: msg.slice(0, 160) };
+  }
+}
+
+async function lerAtivo(service, r) {
+  const st = statsAtivo(service.name);
+  const limite = Math.min(TIMEOUT, MODO_SERVIDOR ? 12 : 10);
+  let res = await checarSite(service.url, limite);
+  // tenta de novo: no servidor, até 2 vezes (menos para site que nunca respondeu de lá);
+  // no iPhone, 1 vez e só se a falha foi rápida, para não somar outro tempo de espera
+  const extras = MODO_SERVIDOR ? (st.oks ? 2 : 0) : 1;
+  for (let n = 0; !res.ok && n < extras && (MODO_SERVIDOR || !res.esgotou); n++) {
+    await pausa(MODO_SERVIDOR ? 3000 * (n + 1) : 1500);
+    res = await checarSite(service.url, limite);
+  }
+  const agora = Date.now();
+  r.ativo = { ms: res.ok ? res.ms : null, codigo: res.codigo || 0, em: agora, tipico: st.amostras.length >= 5 ? mediana(st.amostras) : null };
+  if (res.ok) {
+    const tipico = r.ativo.tipico;
+    const lento = res.ms >= Math.max(CONFIG.ativoLentoMinMs, tipico ? tipico * CONFIG.ativoLentoFator : 6000);
+    r.level = lento ? 2 : 1;
+    r.description = lento
+      ? "Mais lento que o normal (" + segundosTexto(res.ms) + (tipico ? "; o normal é " + segundosTexto(tipico) : "") + ")"
+      : "No ar · respondeu em " + segundosTexto(res.ms);
+    if (res.certificado) r.description += " · o site manda o certificado incompleto";
+    st.amostras = st.amostras.concat(Math.round(res.ms)).slice(-15);
+    st.oks = Math.min(st.oks + 1, 1e6);
+    st.falhas = 0;
+    st.falhaDesde = null;
+    st.ultimaOk = agora;
+  } else {
+    st.falhas++;
+    if (!st.falhaDesde) st.falhaDesde = agora;
+    r.ativo.erro = res.erro;
+    if (res.detalhe) r.ativo.detalhe = res.detalhe;
+    const nunca = !st.oks;
+    const longa = agora - st.falhaDesde > 12 * 3600000;
+    const confirmando = MODO_SERVIDOR && st.falhas < 2;
+    if (nunca || longa || confirmando) {
+      // sem como afirmar que caiu: bloqueio para quem está fora do Brasil, ou falha isolada
+      r.level = 0;
+      r.description = nunca
+        ? (MODO_SERVIDOR ? "Não responde ao servidor do GitHub, que fica fora do Brasil. O iPhone confere normalmente." : "Ainda não respondeu nenhuma vez daqui.") + " (" + res.erro + ")"
+        : longa ? "Sem resposta daqui há mais de 12 h: deve ser bloqueio, não queda."
+        : "Sem resposta nesta verificação (" + res.erro + "). Confirma na próxima.";
+    } else {
+      r.level = 3;
+      r.description = res.erro + (res.esgotou ? "" : " (" + res.detalhe + ")");
+    }
+  }
+  r.ativo.falhas = st.falhas;
+}
+
+// se quase todos os sites falharem juntos, o problema é a conexão de quem verifica, não os serviços
+function conferirRedeAtivos(lista) {
+  const conhecidos = lista.filter(s => s.type === "ativo" && s.ativo && ATIVOS && ATIVOS[s.name] && ATIVOS[s.name].oks > 0);
+  const falharam = conhecidos.filter(s => s.ativo.erro);
+  if (conhecidos.length >= 5 && falharam.length / conhecidos.length >= 0.6) {
+    for (const s of falharam) {
+      s.level = 0;
+      s.description = "Quase todos os sites ficaram sem resposta: parece falha da conexão daqui, não dos serviços.";
+      s.ativo.redeLocal = true;
+    }
+    return true;
+  }
+  return false;
+}
+
+// ---------- linha do tempo do servidor do GitHub (ramo "estado") ----------
+function urlHistoricoServidor() {
+  if (!CONFIG.repositorio) return null;
+  const DIST = globalThis.MONITOR_CARREGADOR;
+  const repo = DIST && DIST.origem ? String(DIST.origem).split("@")[0] : CONFIG.repositorio;
+  return "https://raw.githubusercontent.com/" + repo + "/" + CONFIG.ramoEstado + "/monitor-servicos/historico.json";
+}
+
+function soNiveis(o) {
+  const r = {};
+  for (const k of Object.keys(o || {})) if (o[k] === 1 || o[k] === 2 || o[k] === 3) r[k] = o[k];
+  return r;
+}
+
+async function leiturasDoServidor(timeoutSeg, idadeMaxMin) {
+  const url = urlHistoricoServidor();
+  if (!url) return [];
+  const hoje = chaveDia();
+  const salvo = lerJSON("historico-servidor.json", null);
+  const valeSalvo = salvo && salvo.dia === hoje;
+  if (valeSalvo && Date.now() - salvo.t < idadeMaxMin * 60000) return salvo.leituras || [];
+  try {
+    const h = await novaReq(url, "application/json", UA_APP, timeoutSeg).loadJSON();
+    // nível 0 (sem leitura lá) não informa nada: fica de fora
+    const leituras = (h && Array.isArray(h[hoje]) ? h[hoje] : [])
+      .filter(l => l && typeof l.t === "number")
+      .map(l => ({ t: l.t, a: soNiveis(l.a), s: soNiveis(l.s) }));
+    salvarJSON("historico-servidor.json", { t: Date.now(), dia: hoje, leituras });
+    return leituras;
+  } catch (e) {
+    return valeSalvo ? salvo.leituras || [] : [];
+  }
+}
+
+function juntarLeituras(locais, doServidor) {
+  if (!doServidor || !doServidor.length) return locais;
+  return locais.concat(doServidor.map(l => Object.assign({ o: "g" }, l))).sort((x, y) => x.t - y.t);
+}
+
 const LEITORES = { statuspage: lerStatuspage, slack: lerSlack, gcp: lerGoogleCloud, heroku: lerHeroku, aws: lerAWS,
-  azure: lerAzure, azdevops: lerAzureDevOps, m365: lerM365 };
+  azure: lerAzure, azdevops: lerAzureDevOps, m365: lerM365, ativo: lerAtivo };
 
 async function fetchService(service, modoWidget, cache) {
   const r = {
@@ -884,6 +1091,8 @@ async function fetchService(service, modoWidget, cache) {
     level: 0, status: "SEM DADOS", description: "", components: [], componentsTotal: 0,
     componentsAfetados: 0, incidents: [], available: false, error: null
   };
+
+  if (service.type === "ativo") Object.assign(r, { db: service.db || null, dbTexto: service.dbTexto || null });
 
   if (service.type === "link") {
     r.status = "SÓ PÁGINA";
@@ -1382,7 +1591,7 @@ function duracaoTexto(ms) {
 function retratoServico(s) {
   return {
     tipo: "servico", nome: s.name, cat: s.category, dominio: s.domain, nivel: s.level, status: s.status,
-    desc: String(s.description || "").slice(0, 200), pagina: s.page,
+    desc: String(s.description || "").slice(0, 200), pagina: s.page, br: s.group === "Brasil",
     inc: (s.incidents || []).slice(0, 2).map(i => ({
       n: String(i.name || "").slice(0, 160), st: i.status || "", imp: String(i.impact || "").slice(0, 120),
       b: String((i.updates && i.updates[0] && i.updates[0].body) || "").slice(0, 280)
@@ -1429,6 +1638,7 @@ function textoAlerta(ev) {
       if (r.comp.length) linhas.push("Afetados: " + r.comp.slice(0, 3).join(", ") + (r.afet > 3 ? " +" + (r.afet - 3) : ""));
       if (!i && r.desc) linhas.push(r.desc);
       if (i && i.b) linhas.push(i.b.slice(0, 140));
+      if (r.br) linhas.push("Verificação do site" + (MODO_SERVIDOR ? " pelo servidor do GitHub" : "") + ". Veja os relatos de usuários no painel.");
     }
   }
   if (ev.tipo === "normalizou" && ev.duracao) linhas.push("Ficou " + duracaoTexto(ev.duracao) + " com problema (desde " + (ev.exato ? "" : "~") + hhmm(ev.desde) + ").");
@@ -1490,7 +1700,7 @@ async function notificarMudancas(anterior, dados) {
     const antes = anterior.s[s.name];
     const tipo = transicao(antes, s.level);
     if (tipo && quis(tipo, antes)) {
-      eventos.push(Object.assign({ tipo, nivel: tipo === "normalizou" ? 1 : s.level, retrato: retratoServico(s), abrir: urlScript({ aba: "servicos", servico: s.name }), pagina: s.page },
+      eventos.push(Object.assign({ tipo, nivel: tipo === "normalizou" ? 1 : s.level, retrato: retratoServico(s), abrir: urlScript({ aba: s.group === "Brasil" ? "brasil" : "servicos", servico: s.name }), pagina: s.page },
         tipo === "normalizou" ? duracao(s.name, "s") : {}));
     }
   }
@@ -1927,20 +2137,39 @@ async function carregarTudo(opcoes) {
   const comNoticias = !(opcoes && opcoes.semNoticias);
   const P = (opcoes && opcoes.progresso) || SEM_PROGRESSO;
   TIMEOUT = widget ? CONFIG.timeoutWidget : CONFIG.timeoutApp;
+  MODO_SERVIDOR = !!(opcoes && opcoes.servidor);
+  ATIVOS = null; // relê ativos.json a cada rodada
   promessaM365 = null; // nova leitura do Graph a cada atualização
   const cache = lerJSON("cache.json", null);
 
-  const promServicos = Promise.all(SERVICES.map(s => s.type === "link" ? fetchService(s, widget, cache)
-    : P.acompanhar(s.name, fetchService(s, widget, cache), v => v.available || !!v.cache || v.type === "link")))
+  const normais = SERVICES.filter(s => s.type !== "ativo");
+  const ativos = SERVICES.filter(s => s.type === "ativo");
+  const promNormais = Promise.all(normais.map(s => s.type === "link" ? fetchService(s, widget, cache)
+    : P.acompanhar(s.name, fetchService(s, widget, cache), v => v.available || !!v.cache || v.type === "link")));
+  // os sites do Brasil aparecem como um item só na barra de carregamento
+  const promAtivos = ativos.length
+    ? P.acompanhar("Sites do Brasil (" + ativos.length + ")", Promise.all(ativos.map(s => fetchService(s, widget, cache))),
+      lista => lista.some(v => v.ativo && !v.ativo.erro))
+    : Promise.resolve([]);
+  const promServicos = Promise.all([promNormais, promAtivos])
+    .then(([a, b]) => {
+      conferirRedeAtivos(b);
+      if (ATIVOS) salvarJSON("ativos.json", ATIVOS);
+      return a.concat(b);
+    })
     .then(lista => P.acompanhar("Tradução dos incidentes", traduzirServicos(lista)));
-  const [servicos, sefaz, noticias] = await Promise.all([
+  // linha do tempo do GitHub (no próprio servidor não precisa)
+  const promLinhaServidor = MODO_SERVIDOR || !CONFIG.repositorio ? Promise.resolve([])
+    : P.acompanhar("Linha do tempo do GitHub", leiturasDoServidor(widget ? 5 : 8, widget ? CONFIG.historicoServidorWidgetMin : CONFIG.historicoServidorMin), () => true);
+  const [servicos, sefaz, noticias, leiturasServidor] = await Promise.all([
     promServicos,
     fetchSefaz(P),
     comNoticias
       // os incidentes têm prioridade na tradução: os títulos das notícias vêm depois
       ? fetchAllNews(P).then(lista => CONFIG.traduzir && lista.some(n => n.lang === "en" && !n.titleOrig)
         ? P.acompanhar("Tradução das notícias", promServicos.catch(() => null).then(() => traduzirNoticias(lista))) : lista)
-      : Promise.resolve((cache && cache.noticias) || [])
+      : Promise.resolve((cache && cache.noticias) || []),
+    promLinhaServidor.catch(() => [])
   ]);
 
   // se a SEFAZ falhar agora, usa a última leitura boa (até 2h), marcada como desatualizada
@@ -1960,7 +2189,8 @@ async function carregarTudo(opcoes) {
 
   const dados = { appName: APP_NAME, version: VERSION, atualizado: new Date().toISOString(), servicos, sefaz, noticias };
   const reg = registrarLeitura(dados);
-  dados.historico = reg.leituras;
+  // a linha do tempo junta as leituras deste aparelho com as do servidor do GitHub
+  dados.historico = juntarLeituras(reg.leituras, leiturasServidor);
   salvarJSON("cache.json", Object.assign({}, dados, { historico: undefined }));
   return { dados, anterior: reg.anterior };
 }
@@ -2532,6 +2762,21 @@ h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .tl-bar i{position:absolute;top:0;bottom:0;border-radius:3px}
 .tl-bar b{position:absolute;top:-2px;bottom:-2px;width:2px;background:#fff;border-radius:2px;box-shadow:0 0 8px rgba(255,255,255,.8)}
 .tl-ticks{display:flex;justify-content:space-between;color:var(--faint);font-size:9.5px;font-weight:700;margin-top:5px}
+.svc-head .tl{margin-top:8px}
+.svc-head .tl.mini .tl-bar{height:6px}
+.svc .ms{font-size:11.5px;font-weight:800;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.svc .ms.lento{color:var(--yellow)}
+.logo.sm{width:36px;height:36px;border-radius:11px;padding:7px}
+.br-top .t{font-weight:900;font-size:17px;margin-bottom:4px}
+.br-cont{display:flex;gap:16px;flex-wrap:wrap;margin:12px 0 8px;font-size:12px;color:var(--muted);font-weight:700}
+.br-cont b{font-size:20px;margin-right:4px;font-weight:900}
+.br-grid{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.br-grid span{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:750;padding:6px 9px;border-radius:10px;background:rgba(255,255,255,.05)}
+.br-grid i{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.kv{display:flex;justify-content:space-between;gap:12px;font-size:12.5px;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.05)}
+.kv span{color:var(--muted)}
+.kv b{font-weight:800;text-align:right}
+.foot.wrap{flex-wrap:wrap;justify-content:flex-start}
 .legend{display:flex;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:10.5px;margin-top:10px}
 .legend span{display:inline-flex;align-items:center;gap:5px}
 .legend i{width:9px;height:9px;border-radius:3px;display:inline-block}
@@ -2623,7 +2868,7 @@ h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .mini-row{display:flex;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid rgba(255,255,255,.05)}
 .mini-row:last-child{border-bottom:0}
 .mini-row img{width:28px;height:28px;border-radius:9px;background:#1C2539;padding:5px}
-.tabbar{position:fixed;left:10px;right:10px;bottom:calc(10px + var(--safe-b));display:grid;grid-template-columns:repeat(5,1fr);gap:2px;padding:7px;border-radius:24px;background:rgba(16,22,36,.82);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border:1px solid rgba(255,255,255,.08);box-shadow:0 16px 40px -10px rgba(0,0,0,.7);z-index:50}
+.tabbar{position:fixed;left:10px;right:10px;bottom:calc(10px + var(--safe-b));display:grid;grid-template-columns:repeat(6,1fr);gap:2px;padding:7px;border-radius:24px;background:rgba(16,22,36,.82);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border:1px solid rgba(255,255,255,.08);box-shadow:0 16px 40px -10px rgba(0,0,0,.7);z-index:50}
 .tabbar button{border:0;background:transparent;border-radius:17px;padding:8px 0 7px;color:var(--faint);font-size:10px;font-weight:800;display:flex;flex-direction:column;align-items:center;gap:4px;position:relative}
 .tabbar svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 .tabbar button.active{color:#fff;background:rgba(114,171,255,.16)}
@@ -2681,6 +2926,7 @@ const ICONES = {
   refresh: '<svg viewBox="0 0 24 24" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>',
   resumo: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>',
   servicos: '<svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>',
+  brasil: '<svg viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M12 7.6l7 4.4-7 4.4-7-4.4z"/><circle cx="12" cy="12" r="2"/></svg>',
   sefaz: '<svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6"/><path d="M9 13h7M9 17h5"/></svg>',
   alertas: '<svg viewBox="0 0 24 24"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
   noticias: '<svg viewBox="0 0 24 24"><path d="M4 5h13v14a2 2 0 0 0 2 2H6a2 2 0 0 1-2-2z"/><path d="M17 9h3v10a2 2 0 0 1-2 2"/><path d="M8 9h5M8 13h5M8 17h3"/></svg>'
@@ -2748,7 +2994,7 @@ function montarHTML(dados, estado) {
     fontesNoticia: NEWS_SOURCES.map(f => f.name), materias: materiasDaLista(dados.noticias),
     alertas: prefsAlertas(), enviados: lerJSON("alertas.json", []).slice(0, 25), servico: estado.servico || null,
     auto: CONFIG.autoAtualizarSeg || 0, restaurar: estado.restaurar || null,
-    servicosAlerta: SERVICES.map(sv => ({ nome: sv.name, cat: sv.category, dominio: sv.domain, semApi: sv.type === "link" }))
+    servicosAlerta: SERVICES.map(sv => ({ nome: sv.name, cat: sv.category, dominio: sv.domain, semApi: sv.type === "link", br: sv.group === "Brasil" }))
       .filter(sv => !sv.semApi)
   };
 
@@ -2779,6 +3025,8 @@ function montarHTML(dados, estado) {
   <div id="lista-servicos"></div>
 </section>
 
+<section id="tab-brasil" class="hidden"></section>
+
 <section id="tab-sefaz" class="hidden"></section>
 
 <section id="tab-alertas" class="hidden"></section>
@@ -2795,12 +3043,15 @@ function montarHTML(dados, estado) {
   ${APP_NAME.toUpperCase()} v${VERSION}${DIST ? " · atualização automática" : ""}<br>
   ${DIST ? "Origem: " + DIST.origem + "<br>" : ""}
   Status: APIs oficiais dos provedores · SEFAZ: Monitor WebMania, IntegraNotas e Portal da NF-e<br>
+  Brasil: verificação ativa dos sites (responde? em quanto tempo?) · relatos: DownBrief e Downdetector<br>
+  Linha do tempo: leituras deste iPhone + servidor do GitHub<br>
   Notícias tech: ${NEWS_SOURCES.map(f => f.name).join(", ")} · filtradas por relevância
 </div>
 
 <nav class="tabbar">
   <button data-aba="resumo">${ICONES.resumo}Resumo</button>
   <button data-aba="servicos">${ICONES.servicos}Serviços</button>
+  <button data-aba="brasil">${ICONES.brasil}Brasil</button>
   <button data-aba="sefaz">${ICONES.sefaz}SEFAZ</button>
   <button data-aba="alertas">${ICONES.alertas}Alertas</button>
   <button data-aba="noticias">${ICONES.noticias}Notícias</button>
@@ -2832,7 +3083,7 @@ function clientApp(DATA, CFG) {
   const CLS = ["gray", "green", "yellow", "red"];
   const HIST = DATA.historico || [];
   const AL = CFG.alertas;
-  const st = { aba: CFG.aba, uf: CFG.uf, ufSalva: CFG.ufSalva, grupo: "Todos", regiao: "todas", tema: "todos", materia: null, abertos: new Set(), autAbertos: new Set(), avFiltro: "NF-e", avAbertos: new Set() };
+  const st = { aba: CFG.aba, uf: CFG.uf, ufSalva: CFG.ufSalva, grupo: "Todos", regiao: "todas", tema: "todos", materia: null, abertos: new Set(), autAbertos: new Set(), avFiltro: "NF-e", avAbertos: new Set(), brCat: "Todos", brAbertos: new Set() };
   const R = CFG.restaurar; // estado da tela antes da atualização automática
 
   const hora = t => new Date(t).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
@@ -2853,6 +3104,11 @@ function clientApp(DATA, CFG) {
 
   const servicos = DATA.servicos;
   const monit = servicos.filter(s => s.type !== "link");
+  const ehBR = s => s.group === "Brasil";
+  const brasil = servicos.filter(ehBR);
+  const BR_TXT = ["SEM LEITURA", "NO AR", "LENTO", "FORA"];
+  const msTexto = ms => ms === null || ms === undefined ? "—" : ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(1).replace(".", ",") + " s";
+  const inicioHoje = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); };
   const sefaz = DATA.sefaz;
   const auts = sefaz.autorizadores || [];
   const mapa = sefaz.mapa || {};
@@ -2891,7 +3147,7 @@ function clientApp(DATA, CFG) {
       (opts.ticks ? `<div class="tl-ticks"><span>0h</span><span>6h</span><span>12h</span><span>18h</span><span>24h</span></div>` : "") + `</div>`;
   }
 
-  function quedasHTML(chave, campo) {
+  function quedasHTML(chave, campo, rot) {
     const q = campo === "a" ? quedasSefaz(sefaz, HIST, chave, Date.now()) : quedasDoDia(HIST, chave, campo, Date.now());
     if (!q.length) return `<div class="okline">✓ Nenhuma instabilidade registrada hoje</div>`;
     return q.slice().reverse().map(e => {
@@ -2899,7 +3155,7 @@ function clientApp(DATA, CFG) {
       return `
       <div class="queda"><span class="dot" style="background:${COR[e.nivel]}"></span>
         <div><b>${exato ? "" : "~"}${quando(e.ini)} – ${e.fim ? hora(e.fim) : "agora"}</b>
-        <small>${esc(exato && e.tipo ? e.tipo : e.nivel === 3 ? "Fora do ar" : "Instável")} · ${dur((e.fim || Date.now()) - e.ini)}${e.fim ? "" : " · em andamento"}</small>
+        <small>${esc(exato && e.tipo ? e.tipo : rot ? rot[e.nivel] : e.nivel === 3 ? "Fora do ar" : "Instável")} · ${dur((e.fim || Date.now()) - e.ini)}${e.fim ? "" : " · em andamento"}</small>
         ${exato && e.msg ? `<p>${esc(e.msg)}</p>` : ""}</div>
       </div>`;
     }).join("");
@@ -2940,7 +3196,7 @@ function clientApp(DATA, CFG) {
   // ---------- abas ----------
   function mudarAba(aba) {
     st.aba = aba;
-    ["resumo", "servicos", "sefaz", "alertas", "noticias"].forEach(a => $("tab-" + a).classList.toggle("hidden", a !== aba));
+    ["resumo", "servicos", "brasil", "sefaz", "alertas", "noticias"].forEach(a => $("tab-" + a).classList.toggle("hidden", a !== aba));
     document.querySelectorAll(".tabbar button").forEach(b => b.classList.toggle("active", b.dataset.aba === aba));
     window.scrollTo(0, 0);
   }
@@ -2953,8 +3209,10 @@ function clientApp(DATA, CFG) {
   const cont = [0, 0, 0, 0];
   monit.forEach(s => cont[s.level]++);
   const problemas = monit.filter(s => s.level >= 2);
-  const badge = problemas.length;
+  const badge = problemas.filter(s => !ehBR(s)).length;
   if (badge) document.querySelector('.tabbar button[data-aba="servicos"]').insertAdjacentHTML("beforeend", `<span class="badge">${badge}</span>`);
+  const badgeBR = problemas.filter(ehBR).length;
+  if (badgeBR) document.querySelector('.tabbar button[data-aba="brasil"]').insertAdjacentHTML("beforeend", `<span class="badge">${badgeBR}</span>`);
   const autRuins = auts.filter(a => a.nivel >= 2);
   if (autRuins.length) document.querySelector('.tabbar button[data-aba="sefaz"]').insertAdjacentHTML("beforeend", `<span class="badge" style="background:var(--yellow);color:#1a1200">${autRuins.length}</span>`);
 
@@ -3011,18 +3269,26 @@ function clientApp(DATA, CFG) {
         ${!sefaz.ok && sefaz.erro ? `<div class="err">SEFAZ: ${esc(sefaz.erro)}</div>` : ""}
       </div>
 
+      ${brasil.length ? `<div class="h2"><b>Serviços do Brasil</b><a href="#" id="verBrasil">Ver todos →</a></div>
+      <div class="card tap" id="cardBrasil">${contagemBR()}
+        <div class="br-grid">${brasil.slice().sort(ordemBR).map(s => `<span><i style="background:${COR[s.level]}"></i>${esc(s.name)}</span>`).join("")}</div>
+      </div>` : ""}
+
       <div class="h2"><b>Precisa de atenção</b><small>${problemas.length + autRuins.length || ""}</small></div>
       <div class="card">${atencao || `<div class="empty" style="padding:14px">🎉 Nada a reportar. Tudo rodando.</div>`}</div>
 
       ${noticias ? `<div class="h2"><b>Notícias tech</b><a href="#" id="verNoticias">Ver todas →</a></div><div id="resumo-noticias">${noticias}</div>` : ""}`;
 
     $("verSefaz").onclick = e => { e.preventDefault(); mudarAba("sefaz"); };
+    const vb = $("verBrasil"); if (vb) vb.onclick = e => { e.preventDefault(); mudarAba("brasil"); };
+    const cb = $("cardBrasil"); if (cb) cb.onclick = () => mudarAba("brasil");
     const ba = $("bannerAlertas"); if (ba) ba.onclick = () => mudarAba("alertas");
     $("cardUF").onclick = () => mudarAba("sefaz");
     const vn = $("verNoticias"); if (vn) vn.onclick = e => { e.preventDefault(); mudarAba("noticias"); };
     const rn = $("resumo-noticias"); if (rn) rn.onclick = cliqueNoticia;
     document.querySelectorAll("#tab-resumo [data-svc]").forEach(el => el.onclick = () => {
       const i = servicos.findIndex(s => s.name === el.dataset.svc);
+      if (i >= 0 && ehBR(servicos[i])) { st.brAbertos.add(servicos[i].name); renderBrasil(); mudarAba("brasil"); return; }
       st.abertos.add(i); renderServicos(); mudarAba("servicos");
     });
     document.querySelectorAll("#tab-resumo [data-aut]").forEach(el => el.onclick = () => {
@@ -3043,7 +3309,7 @@ function clientApp(DATA, CFG) {
 
   function renderServicos() {
     const q = $("busca-servicos").value.toLowerCase().trim();
-    const lista = servicos.filter(s =>
+    const lista = servicos.filter(s => !ehBR(s) &&
       (st.grupo === "Todos" || (st.grupo === "Problemas" ? s.level >= 2 : s.group === st.grupo)) &&
       (s.name.toLowerCase().includes(q) || s.category.toLowerCase().includes(q)));
     $("conta-servicos").textContent = lista.length + (lista.length === 1 ? " serviço" : " serviços");
@@ -3071,6 +3337,7 @@ function clientApp(DATA, CFG) {
         det = `
           <div class="lbl"><span>Hoje</span><span>${esc(s.cache ? "valor salvo" : "")}</span></div>
           ${tlHTML(s.name, "s", { ticks: true })}
+          <div style="margin-top:8px">${quedasHTML(s.name, "s")}</div>
           <div class="lbl"><span>Incidentes ativos</span><span>${(s.incidents || []).length || ""}</span></div>
           ${incs || `<div class="okline">✓ Nenhum incidente ativo</div>`}
           ${comps ? `<div class="lbl"><span>Componentes</span><span>${s.componentsAfetados ? s.componentsAfetados + " de " + s.componentsTotal + " afetados" : s.componentsTotal ? s.componentsTotal + " no total" : ""}</span></div>${comps}` : ""}
@@ -3081,7 +3348,7 @@ function clientApp(DATA, CFG) {
         <article class="svc l${s.level} ${aberto ? "open" : ""}">
           <div class="svc-head" data-i="${i}">
             <img class="logo" src="${logo(s.domain)}" onerror="this.style.visibility='hidden'">
-            <div class="grow"><div class="name">${esc(s.name)}</div><div class="cat">${esc(s.category)}</div></div>
+            <div class="grow"><div class="name">${esc(s.name)}</div><div class="cat">${esc(s.category)}</div>${isLink ? "" : tlHTML(s.name, "s", { mini: true })}</div>
             ${isLink ? pill(0, s.status || "SÓ PÁGINA") : pill(s.level)}
             <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
           </div>
@@ -3107,6 +3374,84 @@ function clientApp(DATA, CFG) {
     st.abertos.has(i) ? st.abertos.delete(i) : st.abertos.add(i);
     h.parentElement.classList.toggle("open");
   });
+
+  // ---------- BRASIL (verificação ativa dos sites) ----------
+  // problemas primeiro: fora, lento, sem leitura, no ar
+  function ordemBR(a, b) {
+    const p = s => s.level === 3 ? 4 : s.level === 2 ? 3 : s.level === 0 ? 2 : 1;
+    return p(b) - p(a) || a.name.localeCompare(b.name);
+  }
+  function contagemBR() {
+    const c = [0, 0, 0, 0];
+    brasil.forEach(s => c[s.level]++);
+    return `<div class="br-cont"><span><b style="color:var(--green)">${c[1]}</b>no ar</span><span><b style="color:var(--yellow)">${c[2]}</b>${c[2] === 1 ? "lento" : "lentos"}</span><span><b style="color:var(--red)">${c[3]}</b>fora</span>${c[0] ? `<span><b style="color:var(--muted)">${c[0]}</b>sem leitura</span>` : ""}</div>`;
+  }
+  const CATS_BR = [["Todos", "Todos"], ["Bancos e pagamentos", "Bancos"], ["Operadoras", "Operadoras"], ["Redes e mensagens", "Redes"],
+    ["Streaming e jogos", "Streaming e jogos"], ["Compras e delivery", "Compras"], ["Governo", "Governo"], ["Problemas", "⚠ Com problema"]];
+  const ROT_BR = ["Sem leitura", "No ar", "Lento", "Fora do ar"];
+
+  function renderBrasil() {
+    if (!brasil.length) { $("tab-brasil").innerHTML = `<div class="empty">Nenhum serviço do Brasil configurado.</div>`; return; }
+    const ini = inicioHoje();
+    const nLocal = HIST.filter(l => l.t >= ini && !l.o).length, nGit = HIST.filter(l => l.t >= ini && l.o === "g").length;
+    const lista = brasil.filter(s => st.brCat === "Todos" || (st.brCat === "Problemas" ? s.level >= 2 : s.category === st.brCat)).sort(ordemBR);
+    const cats = CATS_BR.filter(([v]) => v === "Todos" || v === "Problemas" || brasil.some(s => s.category === v));
+
+    const linhas = lista.map(s => {
+      const a = s.ativo || {};
+      const aberto = st.brAbertos.has(s.name);
+      const sub = s.level === 1 ? s.category : s.description;
+      return `
+        <article class="svc l${s.level} ${aberto ? "open" : ""}">
+          <div class="svc-head" data-br="${esc(s.name)}">
+            <img class="logo sm" src="${logo(s.domain)}" onerror="this.style.visibility='hidden'">
+            <div class="grow"><div class="name">${esc(s.name)}</div><div class="cat">${esc(sub)}</div>${tlHTML(s.name, "s", { mini: true })}</div>
+            <span class="ms ${s.level === 2 ? "lento" : ""}">${esc(msTexto(a.ms))}</span>
+            ${pill(s.level, BR_TXT[s.level])}
+          </div>
+          <div class="det">
+            <div class="lbl"><span>Hoje</span><span>${esc(s.category)}</span></div>
+            ${tlHTML(s.name, "s", { ticks: true })}
+            <div style="margin-top:8px">${quedasHTML(s.name, "s", ROT_BR)}</div>
+            <div class="lbl"><span>Última verificação</span><span>${esc(a.em ? hora(a.em) : "")}</span></div>
+            <div class="kv"><span>Resposta</span><b>${esc(a.ms === null || a.ms === undefined ? (a.erro || "—") : msTexto(a.ms))}</b></div>
+            ${a.tipico ? `<div class="kv"><span>Normal deste site</span><b>${esc(msTexto(a.tipico))}</b></div>` : ""}
+            ${a.codigo ? `<div class="kv"><span>Código HTTP</span><b>${esc(a.codigo)}</b></div>` : ""}
+            <div class="small" style="margin-top:10px">${esc(s.description)}</div>
+            <div class="small" style="margin-top:8px">Mede se o site responde. Uma falha só no aplicativo (login, Pix, mensagens) pode não aparecer aqui: confira os relatos de quem usa.</div>
+            <div class="foot wrap">
+              <a class="btn" href="${esc(s.page)}">Abrir site ↗</a>
+              ${s.db ? `<a class="btn" href="https://downbrief.com/pt/status/${encodeURIComponent(s.db)}">${esc(s.dbTexto || "Relatos no DownBrief")} ↗</a>` : ""}
+            </div>
+          </div>
+        </article>`;
+    }).join("");
+
+    $("tab-brasil").innerHTML = `
+      <div class="card br-top">
+        <div class="t">🇧🇷 Serviços do Brasil</div>
+        <div class="small">Verificação ativa: o app confere se o site de cada serviço responde e em quanto tempo. Não são relatos de usuários.</div>
+        ${contagemBR()}
+        <div class="small">Linha do tempo de hoje: ${nLocal} ${nLocal === 1 ? "leitura" : "leituras"} deste iPhone${nGit ? " + " + nGit + " do servidor do GitHub" : ""}.</div>
+        <div class="legend" style="margin-top:10px"><span><i style="background:var(--green)"></i>No ar</span><span><i style="background:var(--yellow)"></i>Lento</span><span><i style="background:var(--red)"></i>Fora</span><span><i style="background:rgba(255,255,255,.12)"></i>Sem leitura</span></div>
+        <div class="foot wrap"><a class="btn" href="https://downdetector.com.br/">Relatos de usuários no Downdetector ↗</a></div>
+      </div>
+      <div class="chips" id="chips-br">${cats.map(([v, r]) => `<button class="chip ${v === st.brCat ? "active" : ""}" data-c="${esc(v)}">${esc(r)}</button>`).join("")}</div>
+      <div class="meta"><span>${lista.length} ${lista.length === 1 ? "serviço" : "serviços"}</span><span>Problemas primeiro</span></div>
+      <div id="lista-br">${linhas || `<div class="empty">Nenhum serviço ${st.brCat === "Problemas" ? "com problema agora. 🎉" : "nesta categoria."}</div>`}</div>`;
+
+    $("chips-br").onclick = e => {
+      const b = e.target.closest(".chip"); if (!b) return;
+      st.brCat = b.dataset.c;
+      renderBrasil();
+    };
+    $("lista-br").onclick = e => {
+      const h = e.target.closest("[data-br]"); if (!h) return;
+      const n = h.dataset.br;
+      st.brAbertos.has(n) ? st.brAbertos.delete(n) : st.brAbertos.add(n);
+      h.parentElement.classList.toggle("open");
+    };
+  }
 
   // ---------- SEFAZ ----------
   function renderSefaz() {
@@ -3402,11 +3747,14 @@ function clientApp(DATA, CFG) {
       s: exemplo.category + " · FORA DO AR · " + hora(Date.now()),
       b: ((exemplo.incidents || [])[0] ? "⚠️ " + exemplo.incidents[0].name + "\n" : "") + ((exemplo.components || []).filter(c => c.level >= 2).length ? "Afetados: " + exemplo.components.filter(c => c.level >= 2).slice(0, 3).map(c => c.name).join(", ") : exemplo.description || "")
     } : null;
-    const servs = CFG.servicosAlerta.map(sv => {
+    const optServ = sv => {
       const on = !AL.desligados.includes(sv.nome);
       return `<div class="opt"><img src="${logo(sv.dominio)}" onerror="this.style.visibility='hidden'"><div class="grow"><div class="t">${esc(sv.nome)}</div><div class="d">${esc(sv.cat)}</div></div>
         <label class="sw"><input type="checkbox" data-svc="${esc(sv.nome)}" ${on ? "checked" : ""}><span></span></label></div>`;
-    }).join("");
+    };
+    const servsBR = CFG.servicosAlerta.filter(sv => sv.br);
+    const servs = CFG.servicosAlerta.filter(sv => !sv.br).map(optServ).join("") +
+      (servsBR.length ? `<div class="lbl" style="margin:16px 0 2px">Brasil · verificação do site</div>` + servsBR.map(optServ).join("") : "");
     const enviados = (CFG.enviados || []).map(a => `<div class="sent"><b>${esc(a.titulo)}</b>${a.corpo ? `<pre>${esc(a.corpo)}</pre>` : ""}<small>${esc(atras(a.t))} · ${esc(hora(a.t))}${a.silenciado ? " · silenciado (horário de silêncio)" : ""}</small></div>`).join("");
 
     $("tab-alertas").innerHTML = `
@@ -3477,12 +3825,18 @@ function clientApp(DATA, CFG) {
     $("btnAtualizar").title = pend.length ? "Aguardando: " + pend.map(i => i.n).join(", ") : "";
   };
 
-  if (CFG.servico) { const i = servicos.findIndex(s => s.name === CFG.servico); if (i >= 0) st.abertos.add(i); }
+  if (CFG.servico) {
+    const i = servicos.findIndex(s => s.name === CFG.servico);
+    if (i >= 0 && ehBR(servicos[i])) { st.brAbertos.add(servicos[i].name); st.aba = "brasil"; }
+    else if (i >= 0) st.abertos.add(i);
+  }
   if (R) {
     st.grupo = R.grupo || st.grupo;
     st.regiao = R.regiao || st.regiao;
     st.tema = R.tema || st.tema;
     st.avFiltro = R.avFiltro || st.avFiltro;
+    st.brCat = R.brCat || st.brCat;
+    (R.brAbertos || []).forEach(n => st.brAbertos.add(n));
     (R.abertos || []).forEach(n => { const i = servicos.findIndex(s => s.name === n); if (i >= 0) st.abertos.add(i); });
     (R.autAbertos || []).forEach(c => st.autAbertos.add(c));
     (R.avAbertos || []).forEach(c => st.avAbertos.add(c));
@@ -3496,6 +3850,7 @@ function clientApp(DATA, CFG) {
   ["touchstart", "touchmove", "scroll", "keydown"].forEach(ev => window.addEventListener(ev, () => { ultimoToque = Date.now(); }, { passive: true }));
   window.__estado = () => ({
     aba: st.aba, uf: st.uf, scroll: window.scrollY, grupo: st.grupo, regiao: st.regiao, tema: st.tema, avFiltro: st.avFiltro, materia: st.materia,
+    brCat: st.brCat, brAbertos: [...st.brAbertos],
     abertos: [...st.abertos].map(i => servicos[i] && servicos[i].name).filter(Boolean),
     autAbertos: [...st.autAbertos], avAbertos: [...st.avAbertos],
     buscaS: $("busca-servicos").value, buscaN: $("busca-noticias").value,
@@ -3503,10 +3858,11 @@ function clientApp(DATA, CFG) {
   });
   renderResumo();
   renderServicos();
+  renderBrasil();
   renderSefaz();
   renderAlertas();
   renderNoticias();
-  mudarAba(["resumo", "servicos", "sefaz", "alertas", "noticias"].includes(st.aba) ? st.aba : "resumo");
+  mudarAba(["resumo", "servicos", "brasil", "sefaz", "alertas", "noticias"].includes(st.aba) ? st.aba : "resumo");
   if (R && R.scroll) window.scrollTo(0, R.scroll);
 }
 
@@ -3544,7 +3900,7 @@ if (config.runsInNotification) {
 
 } else if (params.acao === "auto" || viaAtalho) {
   // completo=1 (usado pelo servidor do GitHub): lê também as fontes pesadas, como o Google Cloud
-  const { dados, anterior } = await carregarTudo({ widget: params.completo !== "1", semNoticias: true });
+  const { dados, anterior } = await carregarTudo({ widget: params.completo !== "1", semNoticias: true, servidor: params.completo === "1" });
   await notificarMudancas(anterior, dados);
   if (typeof Script.setShortcutOutput === "function") Script.setShortcutOutput(textoParaAtalho(dados, ufEscolhida));
   Script.complete();
