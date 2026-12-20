@@ -32,7 +32,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.3.1";
+const VERSION = "4.3.2";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -863,14 +863,16 @@ function registrarLeitura(dados) {
   const mudou = !ultima || JSON.stringify(ultima.a) !== JSON.stringify(leitura.a) ||
     JSON.stringify(ultima.s) !== JSON.stringify(leitura.s);
   const passou = !ultima || leitura.t - ultima.t >= CONFIG.intervaloMinLeituraMin * 60000;
-  if (mudou || passou) leituras.push(leitura);
+  const gravou = mudou || passou;
+  if (gravou) leituras.push(leitura);
 
   hist[hoje] = leituras.slice(-500);
   salvarJSON("historico.json", hist);
 
   // estado anterior para as notificações (última leitura com dados de cada coisa);
   // na primeira leitura do dia, compara com as leituras de ontem
-  const base = (ultima ? [] : (hist[ontem] || [])).concat(leituras.slice(0, -1));
+  // (se a leitura nova não foi gravada, a última gravada já é igual a ela e entra na base)
+  const base = (ultima ? [] : (hist[ontem] || [])).concat(gravou ? leituras.slice(0, -1) : leituras);
   const anterior = { a: {}, s: {} };
   for (const l of base) {
     Object.assign(anterior.a, l.a);

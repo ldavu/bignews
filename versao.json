@@ -1,6 +1,6 @@
 {
-  "versao": "4.3.1",
+  "versao": "4.3.2",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "Instalação mais simples: o próprio carregador agora também se atualiza pelo repositório."
+  "notas": "Corrige alertas repetidos quando o widget ou o botão atualizar rodavam logo depois da última leitura."
 }
