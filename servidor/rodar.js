@@ -11,7 +11,12 @@ const path = require("path");
 
 const RAIZ = path.join(__dirname, "..");
 const ESTADO = path.resolve(process.env.ESTADO || path.join(RAIZ, "estado"));
-const BARK_KEY = (process.env.BARK_KEY || "").trim();
+// aceita só a chave ou o link inteiro do Bark (https://api.day.app/CHAVE/...), com ou sem espaços
+const BARK_KEY = (() => {
+  const v = (process.env.BARK_KEY || "").trim();
+  const m = v.match(/day\.app\/([^\/?#\s]+)/i);
+  return (m ? m[1] : v.replace(/^\/+|\/+$/g, "")).trim();
+})();
 const BARK_URL = (process.env.BARK_URL || "https://api.day.app").replace(/\/+$/, "");
 const NOME_SCRIPT = process.env.MONITOR_SCRIPT || "Monitor";
 const PASTA = path.join(ESTADO, "monitor-servicos");
@@ -20,11 +25,20 @@ fs.mkdirSync(PASTA, { recursive: true });
 // ---------- push pelo Bark ----------
 const icone = dominio => dominio ? "https://www.google.com/s2/favicons?sz=256&domain=" + encodeURIComponent(dominio) : undefined;
 
+let ultimoErroBark = "";
+// aviso que aparece na página da rodada (também no app do GitHub)
+function anotar(tipo, texto) {
+  console.log("::" + tipo + "::" + texto.replace(/\r?\n/g, " "));
+  const sinal = { error: "❌ ", warning: "⚠️ ", notice: "✅ " }[tipo] || "";
+  if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, sinal + texto + "\n\n");
+}
+
 async function mandarBark(msg) {
   const corpo = Object.assign({ group: "Monitor", isArchive: "1" }, msg);
   Object.keys(corpo).forEach(k => corpo[k] === undefined && delete corpo[k]);
   if (!BARK_KEY) {
     console.log("[sem BARK_KEY] aviso não enviado:", JSON.stringify(corpo));
+    ultimoErroBark = "O segredo BARK_KEY não chegou à rodada (vazio ou com outro nome). Confira em Settings → Secrets and variables → Actions → aba Secrets (não Variables), nome exatamente BARK_KEY.";
     return false;
   }
   for (let tentativa = 1; tentativa <= 3; tentativa++) {
@@ -38,9 +52,12 @@ async function mandarBark(msg) {
       const j = await r.json().catch(() => ({}));
       if (r.ok && (j.code === undefined || j.code === 200)) { console.log("Bark: enviado →", corpo.title); return true; }
       console.log("Bark respondeu " + r.status + ": " + JSON.stringify(j).slice(0, 200));
+      ultimoErroBark = "O Bark recusou o envio (HTTP " + r.status + (j.message ? ": " + j.message : "") + "). A chave no segredo BARK_KEY " +
+        "(" + BARK_KEY.length + " caracteres) provavelmente está errada: copie de novo do app Bark só o trecho depois de api.day.app/.";
       if (r.status >= 400 && r.status < 500) return false; // chave errada: não adianta repetir
     } catch (e) {
       console.log("Bark falhou (tentativa " + tentativa + "): " + e.message);
+      ultimoErroBark = "Não consegui falar com o servidor do Bark: " + e.message;
     }
     await new Promise(res => setTimeout(res, 2000 * tentativa));
   }
@@ -122,12 +139,18 @@ const ui = ["Alert", "Color", "DateFormatter", "DrawContext", "LinearGradient", 
 // ---------- execução ----------
 async function principal() {
   if (process.env.MONITOR_TESTE === "1") {
-    await mandarBark({
+    const ok = await mandarBark({
       title: "✅ Monitor no GitHub funcionando",
       subtitle: "Teste · " + new Date().toLocaleString("pt-BR", { timeZone: process.env.TZ || "America/Sao_Paulo" }),
       body: "Daqui para frente, os alertas de queda chegam por aqui a cada verificação.",
       url: "scriptable:///run/" + encodeURIComponent(NOME_SCRIPT), icon: icone("github.com"), level: "timeSensitive"
     });
+    if (ok) {
+      anotar("notice", "Aviso de teste aceito pelo Bark. Se não apareceu no iPhone, confira se as notificações do app Bark estão permitidas (Ajustes → Notificações → Bark) e se o Foco não está bloqueando.");
+    } else {
+      anotar("error", "Aviso de teste NÃO enviado. " + ultimoErroBark);
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -150,6 +173,7 @@ async function principal() {
   await new AsyncFunction(...nomes, codigo)(...nomes.map(n => globais[n]));
   console.log("Verificação em " + ((Date.now() - t0) / 1000).toFixed(1) + " s");
   if (saida) console.log("Resumo: " + saida);
+  if (enviados.some(e => !e.ok)) anotar("warning", "Alerta não entregue ao Bark: " + ultimoErroBark);
   console.log("Alertas nesta rodada: " + (enviados.length ? enviados.map(e => e.titulo + (e.ok ? "" : " (não enviado)")).join(" | ") : "nenhum"));
 }
 
