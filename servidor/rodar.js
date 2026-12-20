@@ -51,10 +51,17 @@ async function mandarBark(msg) {
 class Request {
   constructor(url) { this.url = url; this.method = "GET"; this.headers = {}; this.body = undefined; this.timeoutInterval = 60; this.response = null; }
   async _buscar() {
-    const r = await fetch(this.url, {
-      method: this.method, headers: this.headers, body: this.body, redirect: "follow",
-      signal: AbortSignal.timeout(Math.max(1, Number(this.timeoutInterval) || 60) * 1000)
-    });
+    let r;
+    try {
+      r = await fetch(this.url, {
+        method: this.method, headers: this.headers, body: this.body, redirect: "follow",
+        signal: AbortSignal.timeout(Math.max(1, Number(this.timeoutInterval) || 60) * 1000)
+      });
+    } catch (e) {
+      // "fetch failed" sozinho não diz nada: junta a causa (certificado, DNS, conexão recusada…)
+      const c = e && e.cause;
+      throw new Error(e.message + (c ? " (" + [c.code, c.message].filter(Boolean).join(": ") + ")" : ""));
+    }
     const buf = Buffer.from(await r.arrayBuffer());
     this.response = { statusCode: r.status, headers: Object.fromEntries(r.headers) };
     return buf;
@@ -133,7 +140,7 @@ async function principal() {
   const codigo = fs.readFileSync(path.join(RAIZ, "monitor.js"), "utf8");
   const globais = {
     Request, Notification, FileManager, Keychain, Script,
-    args: { queryParameters: { acao: "auto" }, widgetParameter: null, shortcutParameter: null },
+    args: { queryParameters: { acao: "auto", completo: "1" }, widgetParameter: null, shortcutParameter: null },
     config: { runsInApp: false, runsInWidget: false, runsInAccessoryWidget: false, runsInNotification: false, runsWithSiri: false, widgetFamily: null }
   };
   ui.forEach(n => { globais[n] = Nada; });

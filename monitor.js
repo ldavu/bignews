@@ -3543,7 +3543,8 @@ if (config.runsInNotification) {
   Script.complete();
 
 } else if (params.acao === "auto" || viaAtalho) {
-  const { dados, anterior } = await carregarTudo({ widget: true, semNoticias: true });
+  // completo=1 (usado pelo servidor do GitHub): lê também as fontes pesadas, como o Google Cloud
+  const { dados, anterior } = await carregarTudo({ widget: params.completo !== "1", semNoticias: true });
   await notificarMudancas(anterior, dados);
   if (typeof Script.setShortcutOutput === "function") Script.setShortcutOutput(textoParaAtalho(dados, ufEscolhida));
   Script.complete();
