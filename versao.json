@@ -1,6 +1,6 @@
 {
-  "versao": "4.6.0",
+  "versao": "4.6.1",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "Nova aba Brasil: bancos, Pix/Banco Central, operadoras, WhatsApp, Instagram, streaming, jogos, compras e gov.br, com tempo de resposta e linha do tempo do dia. As linhas do tempo agora juntam as leituras do iPhone e do GitHub."
+  "notas": "Havan na aba Brasil: site, Cartão Havan (Portal do Cliente) e rastreio de pedidos, com tempo de resposta, linha do tempo do dia e relatos no DownBrief."
 }

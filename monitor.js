@@ -36,7 +36,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.6.0";
+const VERSION = "4.6.1";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -152,9 +152,12 @@ const SERVICES = [
     ["Mercado Livre", "Compras e delivery", "mercadolivre.com.br", "https://www.mercadolivre.com.br/", "mercado-livre"],
     ["iFood", "Compras e delivery", "ifood.com.br", "https://www.ifood.com.br/", "ifood"],
     ["Shopee", "Compras e delivery", "shopee.com.br", "https://shopee.com.br/", "shopee"],
+    ["Havan", "Havan", "havan.com.br", "https://www.havan.com.br/", "havan", null, "Site e loja online"],
+    ["Cartão Havan", "Havan", "havan.com.br", "https://portalcliente.havan.com.br/cartao-havan", "havan", "Relatos da Havan no DownBrief", "Portal do Cliente: fatura e 2ª via"],
+    ["Rastreio Havan", "Havan", "havan.com.br", "https://meuspedidos.apps.havan.com.br/", "havan", "Relatos da Havan no DownBrief", "Meus pedidos da loja online"],
     ["gov.br", "Governo", "gov.br", "https://www.gov.br/", "govbr"],
     ["e-CAC (Receita)", "Governo", "receita.fazenda.gov.br", "https://cav.receita.fazenda.gov.br/autenticacao/login", "ecac"]
-  ].map(([name, category, domain, url, db, dbTexto]) => ({ name, category, group: "Brasil", domain, type: "ativo", url, page: url, db, dbTexto }))
+  ].map(([name, category, domain, url, db, dbTexto, sub]) => ({ name, category, group: "Brasil", domain, type: "ativo", url, page: url, db, dbTexto, sub }))
 ];
 
 // ------------------------------------------------------------
@@ -1092,7 +1095,7 @@ async function fetchService(service, modoWidget, cache) {
     componentsAfetados: 0, incidents: [], available: false, error: null
   };
 
-  if (service.type === "ativo") Object.assign(r, { db: service.db || null, dbTexto: service.dbTexto || null });
+  if (service.type === "ativo") Object.assign(r, { db: service.db || null, dbTexto: service.dbTexto || null, sub: service.sub || null });
 
   if (service.type === "link") {
     r.status = "SÓ PÁGINA";
@@ -3386,7 +3389,7 @@ function clientApp(DATA, CFG) {
     brasil.forEach(s => c[s.level]++);
     return `<div class="br-cont"><span><b style="color:var(--green)">${c[1]}</b>no ar</span><span><b style="color:var(--yellow)">${c[2]}</b>${c[2] === 1 ? "lento" : "lentos"}</span><span><b style="color:var(--red)">${c[3]}</b>fora</span>${c[0] ? `<span><b style="color:var(--muted)">${c[0]}</b>sem leitura</span>` : ""}</div>`;
   }
-  const CATS_BR = [["Todos", "Todos"], ["Bancos e pagamentos", "Bancos"], ["Operadoras", "Operadoras"], ["Redes e mensagens", "Redes"],
+  const CATS_BR = [["Todos", "Todos"], ["Havan", "Havan"], ["Bancos e pagamentos", "Bancos"], ["Operadoras", "Operadoras"], ["Redes e mensagens", "Redes"],
     ["Streaming e jogos", "Streaming e jogos"], ["Compras e delivery", "Compras"], ["Governo", "Governo"], ["Problemas", "⚠ Com problema"]];
   const ROT_BR = ["Sem leitura", "No ar", "Lento", "Fora do ar"];
 
@@ -3400,7 +3403,7 @@ function clientApp(DATA, CFG) {
     const linhas = lista.map(s => {
       const a = s.ativo || {};
       const aberto = st.brAbertos.has(s.name);
-      const sub = s.level === 1 ? s.category : s.description;
+      const sub = s.level === 1 ? (s.sub || s.category) : s.description;
       return `
         <article class="svc l${s.level} ${aberto ? "open" : ""}">
           <div class="svc-head" data-br="${esc(s.name)}">

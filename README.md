@@ -87,7 +87,7 @@ Com o painel aberto, ele lê tudo de novo sozinho a cada 1 minuto (as notícias 
 
 ### Serviços do Brasil
 
-A aba **Brasil** acompanha 25 serviços que não publicam página de status: Caixa, Banco do Brasil, Itaú, Bradesco, Santander, Nubank, Inter, PicPay, Mercado Pago, Banco Central, Vivo, Claro, TIM, WhatsApp, Instagram, YouTube, Netflix, Spotify, Steam, Roblox, Mercado Livre, iFood, Shopee, gov.br e e-CAC.
+A aba **Brasil** acompanha 28 serviços que não publicam página de status: Caixa, Banco do Brasil, Itaú, Bradesco, Santander, Nubank, Inter, PicPay, Mercado Pago, Banco Central, Vivo, Claro, TIM, WhatsApp, Instagram, YouTube, Netflix, Spotify, Steam, Roblox, Mercado Livre, iFood, Shopee, gov.br e e-CAC, além da **Havan** (filtro próprio): o site, o **Cartão Havan** (Portal do Cliente: fatura, segunda via, seguros) e o **Rastreio Havan** (meus pedidos). Negociar dívida e Vagas ficam de fora porque o Cloudflare da Havan bloqueia quem confere de fora, e aí a verificação não diria nada.
 
 - **Como mede:** verificação ativa. O Monitor pede só o cabeçalho da página (HEAD, quase sem dados) e anota se o site respondeu e em quanto tempo. **No ar** = respondeu (mesmo com bloqueio de robô, 403). **Lento** = demorou 3x o normal daquele site e mais de 3 s. **Fora** = sem resposta ou erro 5xx. Não são relatos de usuários: uma falha só no aplicativo (login, Pix, mensagens) pode não aparecer. Por isso cada serviço tem o botão **Relatos no DownBrief**, e o topo da aba leva ao **Downdetector**.
 - **Linha do tempo:** cada serviço mostra a faixa do dia (verde, amarelo, vermelho, cinza sem leitura). Tocando, abre a faixa grande com as horas, as quedas do dia com duração, o tempo de resposta e o normal do site.
