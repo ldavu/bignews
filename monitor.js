@@ -32,7 +32,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.4.1";
+const VERSION = "4.4.2";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -50,6 +50,9 @@ const CONFIG = {
   intervaloMinLeituraMin: 2,
   autoAtualizarSeg: 60,    // painel aberto: lê tudo de novo sozinho (0 = desligado)
   traduzir: true,          // traduz para português os textos dos incidentes que vêm em inglês
+  // AWS: regiões que contam para o status (eventos de outras regiões aparecem só como informação).
+  // Eventos globais sempre contam. us-east-1 entra porque vários serviços globais dependem dela.
+  awsRegioes: ["sa-east-1", "us-east-1"],
   noticiasACada: 5         // no automático, notícias a cada N rodadas
 };
 
@@ -553,21 +556,53 @@ async function lerHeroku(service, r) {
   }));
 }
 
+const AWS_REGIOES = { "sa-east-1": "São Paulo", "us-east-1": "N. Virgínia", "us-east-2": "Ohio", "us-west-2": "Oregon", "global": "Global" };
+
+// região do evento: vem no ARN (arn:aws:health:sa-east-1::event/...); vazio = global
+function regiaoAWS(e) {
+  const m = String(e.arn || "").match(/^arn:aws:health:([a-z0-9-]*):/);
+  if (m) return m[1] || "global";
+  const s = String(e.service || "").match(/-([a-z]{2}-[a-z]+-\d)$/);
+  return s ? s[1] : "global";
+}
+
 async function lerAWS(service, r) {
   const data = await requestJSONQualquerCodificacao(service.api);
   const lista = Array.isArray(data) ? data : (data && (data.current || data.events)) || [];
-  const ativos = lista.filter(e => !/^\s*\[(RESOLVED|RESOLVIDO)\]/i.test(e.summary || ""));
-  r.level = !ativos.length ? 1 : ativos.some(e => Number(e.status) >= 3) ? 3 : 2;
-  r.description = ativos.length ? ativos.length + " evento(s) ativo(s)" : "Nenhum evento ativo";
-  r.incidents = ativos.slice(0, CONFIG.maxIncidents).map(e => {
-    const log = Array.isArray(e.event_log) ? e.event_log : [];
-    const ultimo = log[log.length - 1];
+  const regioes = (CONFIG.awsRegioes || []).concat("global");
+  const eventos = lista
+    .filter(e => !/^\s*\[(RESOLVED|RESOLVIDO)\]/i.test(e.summary || "") && String(e.status) !== "0")
+    .map(e => {
+      const log = (Array.isArray(e.event_log) ? e.event_log : []).slice().sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+      const ultimo = log[log.length - 1];
+      const ultimaVez = ultimo && ultimo.timestamp ? Number(ultimo.timestamp) * 1000 : Number(e.date || 0) * 1000;
+      const regiao = regiaoAWS(e);
+      const status = Number(e.status) || 1;
+      const recente = Date.now() - ultimaVez < 24 * 3600000;
+      // 3 = interrupção, 2 = degradação, 1 = informativo (conta como atenção só se for recente)
+      const nivel = status >= 3 ? 3 : status === 2 ? 2 : recente ? 2 : 1;
+      const afetados = e.impacted_services ? Object.keys(e.impacted_services).length : 0;
+      return { e, log, ultimo, ultimaVez, regiao, nivel, afetados, conta: regioes.includes(regiao) && nivel >= 2 };
+    })
+    .sort((a, b) => (b.conta - a.conta) || (b.ultimaVez - a.ultimaVez));
+  const contam = eventos.filter(x => x.conta);
+  const outros = eventos.filter(x => !x.conta);
+  const nomesReg = (CONFIG.awsRegioes || []).map(c => AWS_REGIOES[c] || c).join(" e ");
+  r.level = contam.length ? Math.max(...contam.map(x => x.nivel)) : 1;
+  r.description = (contam.length ? contam.length + " evento(s) ativo(s) em " + nomesReg + " ou global" : "Normal em " + nomesReg + " e nos serviços globais") +
+    (outros.length ? " · " + outros.length + " evento(s) em aberto em outras regiões (não contam no status)" : "");
+  r.incidents = eventos.slice(0, CONFIG.maxIncidents).map(x => {
+    const e = x.e;
+    const regNome = e.region_name || AWS_REGIOES[x.regiao] || x.regiao;
+    const desde = Number(e.date) ? new Date(Number(e.date) * 1000) : null;
     return {
-      name: (e.service_name || e.service || "AWS") + (e.region_name ? " · " + e.region_name : ""),
-      status: Number(e.status) >= 3 ? "Interrupção" : "Instabilidade",
-      impact: cleanText(e.summary || ""),
-      updated: e.date ? new Date(Number(e.date) * 1000).toISOString() : null,
-      updates: ultimo ? [{ body: cleanText(ultimo.message || ultimo.summary).slice(0, 600), date: ultimo.timestamp ? new Date(Number(ultimo.timestamp) * 1000).toISOString() : null }] : []
+      name: (e.service_name || e.service || "AWS") + " · " + regNome,
+      status: (x.conta ? "" : "Outra região · ") + (Number(e.status) >= 3 ? "Interrupção" : Number(e.status) === 2 ? "Degradação" : "Informativo"),
+      impact: [cleanText(e.summary || ""), x.afetados ? x.afetados + " serviços afetados" : "",
+        desde ? "aberto desde " + desde.toLocaleDateString("pt-BR") : ""].filter(Boolean).join(" · "),
+      updated: x.ultimaVez ? new Date(x.ultimaVez).toISOString() : null,
+      maintenance: !x.conta, // azul: só informação
+      updates: x.ultimo ? [{ body: cleanText(x.ultimo.message || x.ultimo.summary).slice(0, 600), date: new Date(x.ultimaVez).toISOString() }] : []
     };
   });
 }
@@ -1116,8 +1151,13 @@ function combinarSefaz(res) {
   return res;
 }
 
-async function fetchSefaz() {
-  const [res, wm, integra] = await Promise.all([fetchPortal(), fetchWebmania(), fetchIntegra()]);
+async function fetchSefaz(P) {
+  P = P || SEM_PROGRESSO;
+  const [res, wm, integra] = await Promise.all([
+    P.acompanhar("SEFAZ · Portal NF-e", fetchPortal(), v => v.ok),
+    P.acompanhar("SEFAZ · WebMania", fetchWebmania(), v => v.ok),
+    P.acompanhar("SEFAZ · IntegraNotas", fetchIntegra(), v => v.ok)
+  ]);
   res.wm = wm;
   res.integra = integra;
   return combinarSefaz(res);
@@ -1575,8 +1615,38 @@ async function fetchNewsSource(source) {
   }
 }
 
-async function fetchAllNews() {
-  const res = await Promise.all(NEWS_SOURCES.map(fetchNewsSource));
+// acompanha cada consulta para a barra de carregamento (só no app)
+function criarProgresso(enviar) {
+  const itens = [];
+  let ultimoEnvio = 0;
+  const foto = () => {
+    const agora = Date.now();
+    return { feitos: itens.filter(i => i.st).length, total: itens.length, limite: TIMEOUT,
+      itens: itens.map(i => ({ n: i.n, st: i.st, ms: (i.st ? i.fim : agora) - i.ini })) };
+  };
+  const mandar = forcar => {
+    const agora = Date.now();
+    const completo = itens.length && itens.every(i => i.st);
+    if (!forcar && !completo && agora - ultimoEnvio < 120) return;
+    ultimoEnvio = agora;
+    try { enviar(foto()); } catch (e) { /* página trocando */ }
+  };
+  const P = {
+    add(n) { const it = { n, st: 0, ini: Date.now(), fim: 0 }; itens.push(it); mandar(); return it; },
+    fim(it, ok) { it.st = ok ? 1 : 2; it.fim = Date.now(); mandar(); },
+    acompanhar(n, prom, deuCerto) {
+      const it = P.add(n);
+      return prom.then(v => { P.fim(it, deuCerto ? deuCerto(v) : true); return v; }, e => { P.fim(it, false); throw e; });
+    },
+    mandar
+  };
+  return P;
+}
+const SEM_PROGRESSO = { add: () => ({}), fim: () => {}, acompanhar: (n, p) => p, mandar: () => {} };
+
+async function fetchAllNews(P) {
+  P = P || SEM_PROGRESSO;
+  const res = await Promise.all(NEWS_SOURCES.map(s => P.acompanhar("Notícias · " + s.name, fetchNewsSource(s), v => v.length > 0)));
   return res.flat().sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, CONFIG.maxNews);
 }
 
@@ -1587,14 +1657,17 @@ async function fetchAllNews() {
 async function carregarTudo(opcoes) {
   const widget = !!(opcoes && opcoes.widget);
   const comNoticias = !(opcoes && opcoes.semNoticias);
+  const P = (opcoes && opcoes.progresso) || SEM_PROGRESSO;
   TIMEOUT = widget ? CONFIG.timeoutWidget : CONFIG.timeoutApp;
   promessaM365 = null; // nova leitura do Graph a cada atualização
   const cache = lerJSON("cache.json", null);
 
   const [servicos, sefaz, noticias] = await Promise.all([
-    Promise.all(SERVICES.map(s => fetchService(s, widget, cache))).then(traduzirServicos),
-    fetchSefaz(),
-    comNoticias ? fetchAllNews() : Promise.resolve((cache && cache.noticias) || [])
+    Promise.all(SERVICES.map(s => s.type === "link" ? fetchService(s, widget, cache)
+      : P.acompanhar(s.name, fetchService(s, widget, cache), v => v.available || !!v.cache || v.type === "link")))
+      .then(lista => P.acompanhar("Tradução dos incidentes", traduzirServicos(lista))),
+    fetchSefaz(P),
+    comNoticias ? fetchAllNews(P) : Promise.resolve((cache && cache.noticias) || [])
   ]);
 
   // se a SEFAZ falhar agora, usa a última leitura boa (até 2h), marcada como desatualizada
@@ -2288,6 +2361,21 @@ h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .toast{position:fixed;left:50%;bottom:calc(96px + var(--safe-b));transform:translateX(-50%) translateY(20px);opacity:0;background:#1F2B44;border:1px solid var(--line2);padding:10px 16px;border-radius:14px;font-size:12.5px;font-weight:700;transition:.25s;z-index:60;white-space:nowrap}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .loading{min-height:80vh;display:grid;place-items:center;text-align:center}
+.carga{padding:40px 4px 20px}
+.cg-barra{height:10px;border-radius:10px;background:rgba(255,255,255,.07);overflow:hidden;margin:18px 0 8px}
+.cg-barra i{display:block;height:100%;width:0;border-radius:10px;background:linear-gradient(90deg,var(--blue),var(--green));transition:width .25s ease}
+.cg-linha{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:14px}
+.cg-linha b{color:var(--text)}
+.cg-lista{border:1px solid var(--line);border-radius:16px;background:var(--card);padding:4px 12px}
+.cg-it{display:flex;align-items:center;gap:9px;padding:7px 0;border-bottom:1px solid rgba(255,255,255,.05);font-size:12.5px}
+.cg-it:last-child{border-bottom:0}
+.cg-it span{width:16px;text-align:center;color:var(--blue);font-weight:900}
+.cg-it b{flex:1;font-weight:700;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cg-it em{font-style:normal;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}
+.cg-it.ok span{color:var(--green)} .cg-it.ok b{color:var(--muted);font-weight:600}
+.cg-it.er span,.cg-it.er em{color:var(--red)}
+.cg-it.lento span,.cg-it.lento em{color:var(--yellow)}
+#topo-prog{position:fixed;left:0;top:0;height:3px;width:0;z-index:50;background:linear-gradient(90deg,var(--blue),var(--green));transition:width .25s ease,opacity .4s;opacity:0}
 .loader{width:56px;height:56px;border-radius:50%;border:4px solid rgba(114,171,255,.15);border-top-color:var(--blue);animation:spin .9s linear infinite;margin:0 auto 18px}
 `;
 
@@ -2304,9 +2392,39 @@ function htmlCarregando() {
   return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>${CSS}</style></head><body>
-<div class="loading"><div><div class="loader"></div>
-<div style="font-weight:900;font-size:18px">Consultando…</div>
-<div class="small" style="margin-top:6px">${SERVICES.length} serviços, SEFAZ e notícias</div></div></div>
+<div class="carga">
+  <div style="font-weight:900;font-size:20px">Consultando…</div>
+  <div class="small" id="cg-sub" style="margin-top:4px">${SERVICES.filter(s => s.type !== "link").length} serviços, SEFAZ e notícias</div>
+  <div class="cg-barra"><i id="cg-fill"></i></div>
+  <div class="cg-linha"><b id="cg-num">0%</b><span id="cg-tempo">0 s</span></div>
+  <div id="cg-lista" class="cg-lista"></div>
+</div>
+<script>
+(function () {
+  const ini = Date.now();
+  let ultimo = null, recebido = 0;
+  const esc = v => String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  function desenhar() {
+    document.getElementById("cg-tempo").textContent = Math.round((Date.now() - ini) / 1000) + " s";
+    if (!ultimo) return;
+    const p = ultimo, extra = Date.now() - recebido;
+    const pct = p.total ? Math.round(p.feitos / p.total * 100) : 0;
+    document.getElementById("cg-fill").style.width = pct + "%";
+    document.getElementById("cg-num").textContent = pct + "% · " + p.feitos + " de " + p.total;
+    const pend = p.itens.filter(i => !i.st), erros = p.itens.filter(i => i.st === 2);
+    document.getElementById("cg-sub").textContent = pend.length ? "Aguardando " + pend.length + (pend.length === 1 ? " fonte" : " fontes") : "Montando o painel…";
+    const ord = p.itens.slice().sort((a, b) => (a.st === 0 ? -1 : a.st === 2 ? 0 : 1) - (b.st === 0 ? -1 : b.st === 2 ? 0 : 1));
+    document.getElementById("cg-lista").innerHTML = ord.map(i => {
+      const s = ((i.st ? i.ms : i.ms + extra) / 1000);
+      const lento = !i.st && s > p.limite * 0.6;
+      return '<div class="cg-it ' + (i.st === 1 ? "ok" : i.st === 2 ? "er" : lento ? "lento" : "") + '"><span>' + (i.st === 1 ? "✓" : i.st === 2 ? "✕" : "…") + "</span><b>" + esc(i.n) + "</b><em>" +
+        (i.st === 2 ? "falhou · " : "") + s.toFixed(1) + " s" + (!i.st ? " / " + p.limite + " s" : "") + "</em></div>";
+    }).join("") + (erros.length ? '<div class="small" style="margin-top:8px">Fontes que falharem aparecem como "sem dados"; o resto do painel abre normalmente.</div>' : "");
+  }
+  window.__progresso = p => { ultimo = p; recebido = Date.now(); desenhar(); };
+  setInterval(desenhar, 250);
+})();
+</script>
 </body></html>`;
 }
 
@@ -2888,6 +3006,15 @@ function clientApp(DATA, CFG) {
   }
 
   window.mostrarCarregando = () => $("btnAtualizar").classList.add("spin");
+  window.__progresso = p => {
+    let b = $("topo-prog");
+    if (!b) { b = document.createElement("div"); b.id = "topo-prog"; document.body.appendChild(b); }
+    const pct = p.total ? Math.round(p.feitos / p.total * 100) : 0;
+    b.style.opacity = pct >= 100 ? "0" : "1";
+    b.style.width = Math.max(4, pct) + "%";
+    const pend = p.itens.filter(i => !i.st);
+    $("btnAtualizar").title = pend.length ? "Aguardando: " + pend.map(i => i.n).join(", ") : "";
+  };
 
   if (CFG.servico) { const i = servicos.findIndex(s => s.name === CFG.servico); if (i >= 0) st.abertos.add(i); }
   if (R) {
@@ -2980,7 +3107,10 @@ if (config.runsInNotification) {
     ocupado = true;
     try {
       const semNoticias = !!auto && rodadas % Math.max(1, CONFIG.noticiasACada) !== 0;
-      const { dados, anterior } = await carregarTudo({ semNoticias });
+      const progresso = criarProgresso(p => {
+        Promise.resolve(webView.evaluateJavaScript("window.__progresso && window.__progresso(" + JSON.stringify(p) + ")", false)).catch(() => {});
+      });
+      const { dados, anterior } = await carregarTudo({ semNoticias, progresso });
       ultimosDados = dados;
       await notificarMudancas(anterior, dados);
       await webView.loadHTML(montarHTML(dados, estado));

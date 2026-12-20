@@ -1,6 +1,6 @@
 {
-  "versao": "4.4.1",
+  "versao": "4.4.2",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "Textos dos incidentes em inglês agora aparecem traduzidos para o português, com opção de ver o original."
+  "notas": "Barra de carregamento mostrando cada fonte, e AWS considerando só São Paulo, N. Virgínia e os eventos globais (outras regiões aparecem como informação)."
 }

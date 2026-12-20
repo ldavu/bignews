@@ -67,6 +67,14 @@ A automação antiga com **Abrir URLs** (`scriptable:///run/Monitor?acao=auto`) 
 
 Com o painel aberto, ele lê tudo de novo sozinho a cada 1 minuto (as notícias a cada 5 minutos), mantendo a aba, a rolagem e o que estava aberto. Se você estiver tocando na tela ou digitando, espera a próxima volta. Para mudar o intervalo, altere `autoAtualizarSeg` no `monitor.js` (0 desliga).
 
+### AWS por região
+
+A AWS publica no painel oficial todos os eventos abertos no mundo, alguns abertos há meses em regiões distantes. Por isso o Monitor só conta no status da AWS os eventos de **São Paulo (sa-east-1)**, **N. Virgínia (us-east-1)**, da qual vários serviços globais dependem, e os **globais**. Os de outras regiões aparecem em azul, como informação, com a data da última atualização e desde quando estão abertos. Para mudar as regiões, altere `awsRegioes` no `monitor.js`. Avisos "informativos" só contam como atenção nas primeiras 24 horas.
+
+### Carregamento
+
+Ao abrir, uma barra mostra quantas fontes já responderam e a lista de cada uma: ✓ respondeu, ✕ falhou, … aguardando, com o tempo de cada uma e o limite (12 s). As que passam de 60% do limite ficam em amarelo, para ver na hora qual está travando. Com o painel aberto, as atualizações mostram uma barra fina no topo.
+
 ### Tradução automática
 
 Os textos dos incidentes que vêm em inglês (título, atualizações e descrição) aparecem em português. Abaixo do serviço, **ver original** mostra o texto em inglês.
