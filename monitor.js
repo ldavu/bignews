@@ -32,7 +32,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.3.3";
+const VERSION = "4.4.0";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -47,7 +47,9 @@ const CONFIG = {
   ufPadrao: "SC",          // troque aqui ou no parâmetro do widget
   intervaloWidgetMin: 10,  // pedido ao iOS (ele decide o momento real)
   lacunaMaxMin: 45,        // sem leitura por mais que isso = cinza
-  intervaloMinLeituraMin: 2
+  intervaloMinLeituraMin: 2,
+  autoAtualizarSeg: 60,    // painel aberto: lê tudo de novo sozinho (0 = desligado)
+  noticiasACada: 5         // no automático, notícias a cada N rodadas
 };
 
 const UA_APP = "MonitorDeServicos-iOS/" + VERSION;
@@ -112,6 +114,17 @@ const SERVICES = [
 
 const SEFAZ = {
   url: "https://www.nfe.fazenda.gov.br/portal/disponibilidade.aspx",
+  // Monitor Sefaz da WebMania (página no Instatus): status por autorizador + avisos com histórico
+  webmania: {
+    bases: ["https://api.instatus.com/status/monitorsefaz.webmaniabr.com", "https://monitorsefaz.webmaniabr.com"],
+    rss: "https://monitorsefaz.webmaniabr.com/history.rss",
+    pagina: "https://monitorsefaz.webmaniabr.com"
+  },
+  // IntegraNotas: situação e tempo de resposta por estado
+  integra: {
+    url: "https://integranotas.com.br/api/sefaz/nfe",
+    pagina: "https://integranotas.com.br/doc/sefaz/monitor/nfe"
+  },
   idTabela: "gdvDisponibilidade2",
   ufs: ["AC","AL","AM","AP","BA","CE","DF","ES","GO","MA","MG","MS","MT","PA","PB",
         "PE","PI","PR","RJ","RN","RO","RR","RS","SC","SE","SP","TO"],
@@ -771,7 +784,7 @@ function mapaUFs(codigos) {
   return mapa;
 }
 
-async function fetchSefaz() {
+async function fetchPortal() {
   const res = { ok: false, erro: null, verificacao: null, colunas: [], autorizadores: [], fonte: SEFAZ.url, lidoEm: new Date().toISOString() };
   try {
     const html = await requestText(SEFAZ.url, UA_NAVEGADOR);
@@ -783,6 +796,241 @@ async function fetchSefaz() {
   }
   res.mapa = mapaUFs(res.autorizadores.map(a => a.codigo));
   return res;
+}
+
+// ---------- WebMania (Instatus) ----------
+const MESES_EN = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+const STATUS_INSTATUS = { INVESTIGATING: "Investigando", IDENTIFIED: "Identificado", MONITORING: "Monitorando", RESOLVED: "Resolvido" };
+
+function nivelInstatus(s) {
+  s = String(s || "").toUpperCase();
+  if (s === "OPERATIONAL") return 1;
+  if (s === "MAJOROUTAGE") return 3;
+  return /OUTAGE|DEGRADED|MAINTENANCE/.test(s) ? 2 : 0;
+}
+
+function docDoTexto(t) {
+  const m = String(t || "").match(/NFC-e|NF-e|CT-e|MDF-e/i);
+  return m ? { "nfc-e": "NFC-e", "nf-e": "NF-e", "ct-e": "CT-e", "mdf-e": "MDF-e" }[m[0].toLowerCase()] : null;
+}
+
+// "NF-e: Sefaz PR (Offline)" -> { doc, cod, tipo }
+function lerTituloAviso(t) {
+  const m = String(t || "").match(/^\s*([^:]+):\s*Sefaz\s+([A-Z]{2,4}(?:-[A-Z]{2})?)\s*(?:\(([^)]*)\))?/i);
+  return { doc: docDoTexto(m ? m[1] : t), cod: m ? m[2].toUpperCase() : null, tipo: m && m[3] ? m[3].trim() : "" };
+}
+
+function nivelAviso(tipo, impacto) {
+  if (/offline|indispon|fora|parad/i.test(tipo)) return 3;
+  if (tipo) return 2;
+  return Math.max(2, nivelInstatus(impacto));
+}
+
+function duracaoInglesMs(t) {
+  let ms = 0;
+  String(t || "").replace(/(\d+)\s*(day|hour|minute|second)/gi, (_, n, u) => {
+    ms += Number(n) * { day: 86400000, hour: 3600000, minute: 60000, second: 1000 }[u.toLowerCase()];
+  });
+  return ms || null;
+}
+
+function parseHistoricoWebmania(xml) {
+  const itens = xml.match(/<item>[\s\S]*?<\/item>/gi) || [];
+  return itens.map(it => {
+    const titulo = cleanText(extractTag(it, "title"));
+    const link = cleanText(extractTag(it, "link"));
+    const inicio = Date.parse(cleanText(extractTag(it, "pubDate")));
+    const conteudo = (it.match(/<content:encoded>([\s\S]*?)<\/content:encoded>/i) || [])[1] || "";
+    const html = conteudo.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+    const ano = new Date(isNaN(inicio) ? Date.now() : inicio).getUTCFullYear();
+    const atualizacoes = [];
+    const re = /<small>\s*([A-Za-z]{3})[^<]*<var[^>]*>\s*(\d{1,2})\s*<\/var>\s*,\s*<var[^>]*>\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*<\/var>\s*GMT\s*([+-]\d{1,2})?[^<]*<\/small>\s*(?:<br\s*\/?>)?\s*<strong>([\s\S]*?)<\/strong>\s*-?\s*([\s\S]*?)<\/p>/gi;
+    let m;
+    while ((m = re.exec(html))) {
+      const mes = MESES_EN[m[1].toLowerCase()];
+      if (mes === undefined) continue;
+      let t = Date.UTC(ano, mes, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5] || 0)) - Number(m[6] || 0) * 3600000;
+      if (!isNaN(inicio) && t < inicio - 86400000) t = Date.UTC(ano + 1, mes, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5] || 0)) - Number(m[6] || 0) * 3600000;
+      atualizacoes.push({ t, status: cleanText(m[7]), msg: cleanText(m[8]).replace(/\.\.$/, ".") });
+    }
+    atualizacoes.sort((a, b) => b.t - a.t);
+    const resolvido = atualizacoes.find(u => /resolv/i.test(u.status));
+    const durTxt = (cleanText(extractTag(it, "description")).match(/Duration:\s*([^\n]*?)(?:\s+Affected|$)/i) || [])[1];
+    const tt = lerTituloAviso(titulo);
+    let fim = resolvido ? resolvido.t : null;
+    if (!fim && !atualizacoes.length && durTxt && !isNaN(inicio)) fim = inicio + (duracaoInglesMs(durTxt) || 0);
+    return {
+      id: (link.match(/([a-z0-9]{12,})\/?$/i) || [])[1] || link || titulo + inicio,
+      nome: titulo, doc: tt.doc, cod: tt.cod, tipo: tt.tipo, nivel: nivelAviso(tt.tipo, ""),
+      inicio: isNaN(inicio) ? (atualizacoes.length ? atualizacoes[atualizacoes.length - 1].t : Date.now()) : inicio,
+      fim, url: link || SEFAZ.webmania.pagina, atualizacoes: atualizacoes.slice(0, 6)
+    };
+  });
+}
+
+async function fetchWebmania() {
+  const r = { ok: false, erro: null, grupos: [], codsNFe: [], incidentes: [], cobreDesde: null, lidoEm: new Date().toISOString(), pagina: SEFAZ.webmania.pagina };
+  const tentar = async caminho => {
+    let erro;
+    for (const base of SEFAZ.webmania.bases) {
+      try { return await requestJSON(base + caminho); } catch (e) { erro = e; }
+    }
+    throw erro;
+  };
+  const [comp, resumoWm, rss] = await Promise.allSettled([tentar("/v3/components.json"), tentar("/v3/summary.json"), requestText(SEFAZ.webmania.rss)]);
+
+  if (comp.status === "fulfilled" && comp.value && Array.isArray(comp.value.components)) {
+    for (const g of comp.value.components) {
+      const doc = docDoTexto(g.name);
+      if (!doc || !Array.isArray(g.children)) continue;
+      r.grupos.push({
+        doc, nivel: nivelInstatus(g.status),
+        itens: g.children.map(c => ({ cod: String(c.name || "").toUpperCase().trim(), nivel: nivelInstatus(c.status), ufs: String(c.description || "").trim() }))
+          .filter(c => c.cod)
+      });
+    }
+    const nfe = r.grupos.find(g => g.doc === "NF-e");
+    r.codsNFe = nfe ? nfe.itens.map(i => i.cod) : [];
+    r.ok = r.grupos.length > 0;
+  } else if (comp.status === "rejected") r.erro = String((comp.reason && comp.reason.message) || comp.reason);
+
+  const porId = {};
+  if (rss.status === "fulfilled" && /<rss|<item>/i.test(rss.value)) {
+    const lista = parseHistoricoWebmania(rss.value);
+    lista.forEach(i => { porId[i.id] = i; });
+    // o feed traz só os mais recentes: o histórico vale a partir do aviso mais antigo dele
+    r.cobreDesde = lista.length < 20 ? 0 : Math.min(...lista.map(i => i.inicio));
+  }
+  if (resumoWm.status === "fulfilled" && resumoWm.value) {
+    const s = resumoWm.value;
+    for (const a of s.activeIncidents || []) {
+      const i = porId[a.id] || (porId[a.id] = Object.assign({ id: a.id, nome: a.name, url: a.url, atualizacoes: [] }, lerTituloAviso(a.name)));
+      i.fim = null;
+      i.inicio = Date.parse(a.started) || i.inicio || Date.now();
+      i.nivel = nivelAviso(i.tipo, a.impact);
+      if (a.lastUpdate && a.lastUpdate.message && !i.atualizacoes.some(u => u.msg === a.lastUpdate.message)) {
+        i.atualizacoes.unshift({ t: Date.parse(a.lastUpdate.createdAt) || Date.now(), status: STATUS_INSTATUS[a.status] || a.status || "", msg: String(a.lastUpdate.message) });
+      }
+    }
+    for (const a of s.recentlyResolvedIncidents || []) {
+      const i = porId[a.id] || (porId[a.id] = Object.assign({ id: a.id, nome: a.name, url: a.url, atualizacoes: [] }, lerTituloAviso(a.name)));
+      i.inicio = Date.parse(a.started) || i.inicio;
+      i.fim = Date.parse(a.resolved) || i.fim || null;
+      if (!i.nivel) i.nivel = nivelAviso(i.tipo, a.impact);
+    }
+  }
+  r.incidentes = Object.values(porId).filter(i => i.inicio).sort((a, b) => b.inicio - a.inicio).slice(0, 40);
+  return r;
+}
+
+// ---------- IntegraNotas ----------
+async function fetchIntegra() {
+  const r = { ok: false, erro: null, estados: {}, consultado: null, pagina: SEFAZ.integra.pagina };
+  try {
+    const j = await requestJSON(SEFAZ.integra.url);
+    for (const e of (j && j.estados) || []) {
+      if (!SEFAZ.ufs.includes(e.uf)) continue;
+      r.estados[e.uf] = { situacao: String(e.situacao || "sem_servico"), tempo: typeof e.tempo_medio === "number" ? e.tempo_medio : null, svc: !!e.svc_disponivel };
+    }
+    r.consultado = (j && j.consultado_em) || null;
+    r.ok = Object.keys(r.estados).length > 0;
+  } catch (e) {
+    r.erro = String((e && e.message) || e);
+  }
+  return r;
+}
+
+// junta as três fontes: nível do autorizador pela WebMania (ou pelo portal), serviços pelo portal
+function combinarSefaz(res) {
+  const wm = res.wm;
+  res.portalOk = res.ok;
+  res.erroPortal = res.ok ? null : res.erro;
+  const nfe = wm && wm.ok ? wm.grupos.find(g => g.doc === "NF-e") : null;
+  const porCod = {};
+  res.autorizadores.forEach(a => { a.nivelPortal = a.nivel; porCod[a.codigo] = a; });
+  if (nfe) {
+    for (const it of nfe.itens) {
+      let a = porCod[it.cod];
+      if (!a) { a = { codigo: it.cod, nivel: 0, nivelPortal: null, servicos: [] }; res.autorizadores.push(a); porCod[it.cod] = a; }
+      a.nivelWm = it.nivel;
+      if (it.nivel) a.nivel = it.nivel;
+    }
+  }
+  for (const i of (wm && wm.incidentes) || []) {
+    if (i.doc !== "NF-e" || i.fim || !porCod[i.cod]) continue;
+    const a = porCod[i.cod];
+    a.nivel = Math.max(a.nivel, i.nivel);
+    if (!a.aviso) a.aviso = { nome: i.nome, desde: i.inicio, msg: (i.atualizacoes[0] && i.atualizacoes[0].msg) || "", url: i.url };
+  }
+  const ordem = c => (c.startsWith("SVC") ? 2 : c.startsWith("SV") ? 1 : 0);
+  res.autorizadores.sort((a, b) => ordem(a.codigo) - ordem(b.codigo) || a.codigo.localeCompare(b.codigo));
+  res.ok = res.autorizadores.some(a => a.nivel > 0);
+  res.erro = res.ok ? null : (res.erro || (wm && wm.erro) || "Sem dados da SEFAZ agora.");
+  res.mapa = mapaUFs(res.autorizadores.map(a => a.codigo));
+  res.fontes = [nfe ? "WebMania" : null, res.integra && res.integra.ok ? "IntegraNotas" : null, res.portalOk ? "Portal NF-e" : null].filter(Boolean);
+  return res;
+}
+
+async function fetchSefaz() {
+  const [res, wm, integra] = await Promise.all([fetchPortal(), fetchWebmania(), fetchIntegra()]);
+  res.wm = wm;
+  res.integra = integra;
+  return combinarSefaz(res);
+}
+
+// avisos da WebMania que tocam o dia de hoje para um autorizador de NF-e
+// (null = sem histórico confiável: usar as leituras do próprio app)
+function avisosDoDia(sefaz, cod, agora) {
+  const wm = sefaz && sefaz.wm;
+  if (!wm || !wm.ok || wm.cobreDesde === null || wm.cobreDesde === undefined) return null;
+  if (!(wm.codsNFe || []).includes(cod)) return null;
+  const d = new Date(agora);
+  d.setHours(0, 0, 0, 0);
+  const ini = d.getTime();
+  if (wm.cobreDesde > ini) return null;
+  return (wm.incidentes || []).filter(i => i.doc === "NF-e" && i.cod === cod && i.inicio <= agora && (!i.fim || i.fim >= ini))
+    .sort((a, b) => a.inicio - b.inicio);
+}
+
+function linhaTempoSefaz(sefaz, leituras, cod, agora, lacunaMin) {
+  const avisos = avisosDoDia(sefaz, cod, agora);
+  if (!avisos) return Object.assign(linhaDoTempo(leituras, cod, "a", agora, lacunaMin), { fonte: "leituras" });
+  const d = new Date(agora);
+  d.setHours(0, 0, 0, 0);
+  const inicio = d.getTime();
+  const lista = avisos.slice();
+  // problema agora sem aviso aberto: marca o final pelo que o app leu
+  const aut = ((sefaz && sefaz.autorizadores) || []).find(a => a.codigo === cod);
+  if (aut && aut.nivel >= 2 && !lista.some(i => !i.fim)) {
+    let desde = agora - 60000;
+    const pts = (leituras || []).filter(l => l.t >= inicio && l.a && l.a[cod] !== undefined);
+    for (let k = pts.length - 1; k >= 0 && pts[k].a[cod] >= 2; k--) desde = pts[k].t;
+    lista.push({ inicio: desde, fim: null, nivel: aut.nivel });
+  }
+  const cortes = [inicio, agora];
+  lista.forEach(i => { cortes.push(Math.max(inicio, i.inicio), Math.min(agora, i.fim || agora)); });
+  const pts = cortes.filter(t => t >= inicio && t <= agora).sort((a, b) => a - b);
+  const segs = [];
+  for (let k = 0; k < pts.length - 1; k++) {
+    const a = pts[k], b = pts[k + 1];
+    if (b <= a) continue;
+    let n = 1;
+    lista.forEach(i => { if (i.inicio <= a && (i.fim || agora) >= b) n = Math.max(n, i.nivel); });
+    const u = segs[segs.length - 1];
+    if (u && u.nivel === n && u.fim === a) u.fim = b;
+    else segs.push({ ini: a, fim: b, nivel: n });
+  }
+  return { inicio, fim: inicio + 86400000, agora, segs, leituras: (leituras || []).filter(l => l.t >= inicio).length, fonte: "webmania", avisos: avisos.length };
+}
+
+function quedasSefaz(sefaz, leituras, cod, agora) {
+  const avisos = avisosDoDia(sefaz, cod, agora);
+  if (!avisos) return quedasDoDia(leituras, cod, "a", agora).map(e => Object.assign(e, { fonte: "leituras" }));
+  return avisos.map(i => {
+    const ups = i.atualizacoes || [];
+    const primeira = ups.slice().reverse().find(u => u.msg) || {};
+    return { ini: i.inicio, fim: i.fim, nivel: i.nivel, fonte: "webmania", nome: i.nome, tipo: i.tipo, msg: primeira.msg || "", url: i.url };
+  });
 }
 
 // ------------------------------------------------------------
@@ -938,7 +1186,9 @@ function retratoSefaz(aut, dados, ufs, minha) {
     nivel: aut.nivel, status: NIVEL_TEXTO[aut.nivel],
     ruins: aut.servicos.filter(s => s.nivel >= 2).map(s => s.nome + (s.nivel === 3 ? " (fora)" : " (instável)")),
     cont: cont ? { cod: cont.codigo, nivel: cont.nivel } : null,
-    verif: dados.sefaz.verificacao || null, pagina: SEFAZ.url
+    verif: dados.sefaz.verificacao || null, pagina: aut.aviso ? aut.aviso.url : SEFAZ.webmania.pagina,
+    aviso: aut.aviso ? { nome: String(aut.aviso.nome || "").slice(0, 120), msg: String(aut.aviso.msg || "").slice(0, 240), desde: aut.aviso.desde } : null,
+    resp: minha && dados.sefaz.integra && dados.sefaz.integra.ok ? dados.sefaz.integra.estados[minha] || null : null
   };
 }
 
@@ -951,6 +1201,10 @@ function textoAlerta(ev) {
   let titulo;
   if (r.tipo === "sefaz") {
     titulo = EMOJI[ev.tipo] + " " + r.nome + (ev.tipo === "fora" ? " fora do ar" : ev.tipo === "atencao" ? " instável" : " normalizada");
+    if (ev.tipo !== "normalizou" && r.aviso) {
+      linhas.push("📣 " + (r.aviso.msg || r.aviso.nome).slice(0, 170));
+      if (r.aviso.desde) linhas.push("Desde " + hhmm(r.aviso.desde) + " (Monitor WebMania)");
+    }
     if (r.ruins.length) linhas.push("Serviços: " + r.ruins.join(", "));
     linhas.push("Autorizador " + r.aut + (r.ufs.length > 1 ? " · atende " + r.ufs.slice(0, 8).join(", ") + (r.ufs.length > 8 ? "…" : "") : ""));
     if (ev.tipo !== "normalizou" && r.cont) linhas.push("Contingência " + r.cont.cod + ": " + NIVEL_TEXTO[r.cont.nivel].toLowerCase());
@@ -964,7 +1218,7 @@ function textoAlerta(ev) {
       if (i && i.b) linhas.push(i.b.slice(0, 140));
     }
   }
-  if (ev.tipo === "normalizou" && ev.duracao) linhas.push("Ficou " + duracaoTexto(ev.duracao) + " com problema (desde ~" + hhmm(ev.desde) + ").");
+  if (ev.tipo === "normalizou" && ev.duracao) linhas.push("Ficou " + duracaoTexto(ev.duracao) + " com problema (desde " + (ev.exato ? "" : "~") + hhmm(ev.desde) + ").");
   const sub = (r.tipo === "sefaz" ? "NF-e" : r.cat) + " · " + (ev.tipo === "normalizou" ? "NORMAL" : r.status) + " · " + quando;
   return { titulo, sub, corpo: linhas.join("\n") };
 }
@@ -1013,9 +1267,9 @@ async function notificarMudancas(anterior, dados) {
     tipo === "atencao" ? p.atencao :
     tipo === "normalizou" ? p.normalizou && ((antes === 3 && p.fora) || (antes === 2 && p.atencao)) : false;
   const duracao = (chave, campo) => {
-    const q = quedasDoDia(hist, chave, campo, agora);
+    const q = campo === "a" ? quedasSefaz(dados.sefaz, hist, chave, agora) : quedasDoDia(hist, chave, campo, agora);
     const u = q[q.length - 1];
-    return u && u.fim ? { duracao: u.fim - u.ini, desde: u.ini } : {};
+    return u && u.fim ? { duracao: u.fim - u.ini, desde: u.ini, exato: u.fonte === "webmania" } : {};
   };
 
   for (const s of dados.servicos) {
@@ -1098,6 +1352,8 @@ function htmlNotificacao(info) {
     if (a.tipo === "sefaz") {
       if (a.ruins && a.ruins.length) det.push(`<div class="li"><b>Com problema</b>${esc(a.ruins.join(", "))}</div>`);
       det.push(`<div class="li"><b>Autorizador</b>${esc(a.aut)}${a.ufs && a.ufs.length > 1 ? " · " + esc(a.ufs.join(", ")) : ""}</div>`);
+      if (a.aviso && a.evento !== "normalizou") det.push(`<div class="li"><b>Aviso${a.aviso.desde ? " desde " + esc(hhmm(a.aviso.desde)) : ""}</b>${esc(a.aviso.msg || a.aviso.nome)}</div>`);
+      if (a.resp && a.resp.tempo !== null) det.push(`<div class="li"><b>Tempo de resposta</b>${esc(a.resp.tempo)} s · ${esc(a.resp.situacao)}</div>`);
       if (a.cont) det.push(`<div class="li"><b>Contingência</b>${esc(a.cont.cod)} · <span style="color:${COR[a.cont.nivel]}">${esc(NIVEL_TEXTO[a.cont.nivel])}</span></div>`);
     } else {
       (a.inc || []).forEach(i => det.push(`<div class="inc"><b>${esc(i.n)}</b><em>${esc([i.st, i.imp].filter(Boolean).join(" · "))}</em>${i.b ? `<p>${esc(i.b)}</p>` : ""}</div>`));
@@ -1231,8 +1487,9 @@ function resumo(dados, uf) {
   const info = (dados.sefaz.mapa || mapaUFs([]))[uf] || { autorizador: uf, contingencia: "SVC-AN" };
   const aut = dados.sefaz.autorizadores.find(a => a.codigo === info.autorizador) || null;
   const agora = Date.now();
-  const tl = linhaDoTempo(dados.historico, info.autorizador, "a", agora, CONFIG.lacunaMaxMin);
-  const quedas = quedasDoDia(dados.historico, info.autorizador, "a", agora);
+  const tl = linhaTempoSefaz(dados.sefaz, dados.historico, info.autorizador, agora, CONFIG.lacunaMaxMin);
+  const quedas = quedasSefaz(dados.sefaz, dados.historico, info.autorizador, agora);
+  const integra = dados.sefaz.integra && dados.sefaz.integra.ok ? dados.sefaz.integra.estados[uf] || null : null;
   const autRuins = dados.sefaz.autorizadores.filter(a => a.nivel >= 2);
 
   let titulo, nivelGeral;
@@ -1242,13 +1499,27 @@ function resumo(dados, uf) {
   else { titulo = "Sem conexão"; nivelGeral = 0; }
 
   return {
-    monit, cont, problemas, titulo, nivelGeral, uf, info, aut, tl, quedas, autRuins,
+    monit, cont, problemas, titulo, nivelGeral, uf, info, aut, tl, quedas, autRuins, integra,
     sefazNivel: aut ? aut.nivel : 0,
     sefazTexto: !dados.sefaz.ok ? "Sem dados" : !aut ? "Não listado" :
       aut.nivel === 1 ? "Normal" : aut.nivel === 2 ? "Instável" : aut.nivel === 3 ? "Fora do ar" : "Sem dados",
     servicosSefazOk: aut ? aut.servicos.filter(s => s.nivel === 1).length : 0,
     servicosSefazTotal: aut ? aut.servicos.filter(s => s.nivel > 0).length : 0
   };
+}
+
+// texto devolvido ao app Atalhos (dá para usar em "Mostrar resultado" ou "Falar texto")
+function textoParaAtalho(dados, uf) {
+  const r = resumo(dados, uf);
+  const fora = r.problemas.filter(p => p.level === 3).map(p => p.name), atencao = r.problemas.filter(p => p.level === 2).map(p => p.name);
+  const partes = [];
+  if (fora.length) partes.push(fora.length + " fora do ar (" + fora.join(", ") + ")");
+  if (atencao.length) partes.push(atencao.length + " em atenção (" + atencao.join(", ") + ")");
+  if (!partes.length) partes.push(r.titulo);
+  partes.push("SEFAZ " + uf + ": " + r.sefazTexto.toLowerCase() + (r.quedas.length ? " (" + textoQuedas(r).toLowerCase() + ")" : ""));
+  const outros = r.autRuins.filter(a => a.codigo !== r.info.autorizador).map(a => a.codigo);
+  if (outros.length) partes.push("Também com problema: " + outros.join(", "));
+  return partes.join(" · ") + " · " + horaCurta(new Date());
 }
 
 // ------------------------------------------------------------
@@ -1420,7 +1691,7 @@ function linhaSefaz(pilha, r, fonte) {
 }
 
 function textoQuedas(r) {
-  if (!r.quedas.length) return r.tl.leituras ? "Sem quedas hoje" : "Sem leituras hoje";
+  if (!r.quedas.length) return r.tl.fonte === "webmania" || r.tl.leituras ? "Sem quedas hoje" : "Sem leituras hoje";
   const emCurso = r.quedas.some(q => !q.fim);
   return r.quedas.length + (r.quedas.length > 1 ? " quedas hoje" : " queda hoje") + (emCurso ? " · agora" : "");
 }
@@ -1475,6 +1746,10 @@ function widgetMedio(w, dados, r, foco) {
     esq.addSpacer(4);
     txt(esq, "Autorizador: " + r.info.autorizador, Font.mediumSystemFont(10), WC.mudo);
     txt(esq, "Contingência: " + r.info.contingencia, Font.mediumSystemFont(10), WC.mudo);
+    if (r.integra && r.integra.tempo !== null) {
+      const lenta = /lenta|parada|contingencia/.test(r.integra.situacao);
+      txt(esq, "Resposta: " + r.integra.tempo + " s" + (lenta ? " · " + r.integra.situacao : ""), Font.mediumSystemFont(10), lenta ? WC.amarelo : WC.mudo);
+    }
     esq.addSpacer(4);
     txt(esq, textoQuedas(r), Font.semiboldSystemFont(10), r.quedas.length ? WC.amarelo : WC.verde);
   } else {
@@ -1796,6 +2071,27 @@ h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .aut .nm{color:var(--muted);font-size:11px;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .aut .more{display:none;margin-top:10px}
 .aut.open .more{display:block}
+.av{padding:13px 14px;border-bottom:1px solid var(--line);cursor:pointer}
+.av:last-child{border-bottom:0}
+.av .r1{display:flex;gap:11px;align-items:flex-start}
+.av .ic{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-size:13px;font-weight:900;flex-shrink:0}
+.av .ic.ok{background:rgba(67,201,154,.16);color:var(--green)}
+.av .ic.on{background:rgba(241,107,117,.2);color:var(--red)}
+.av .ic.on2{background:rgba(245,185,95,.2);color:var(--yellow)}
+.av b.t{display:block;font-size:14px;line-height:1.35}
+.av small{display:block;color:var(--muted);font-size:11.5px;margin-top:3px}
+.av .more{display:none;margin:10px 0 0 37px;border-left:2px solid var(--line);padding-left:12px}
+.av.open .more{display:block}
+.av .up{margin-bottom:10px}
+.av .up b{font-size:12px}
+.av .up span{color:var(--muted);font-size:11px}
+.av .up p{margin:4px 0 0;font-size:12.5px;line-height:1.45;color:var(--text)}
+.dia{color:var(--muted);font-size:11px;font-weight:900;letter-spacing:.4px;padding:12px 14px 4px;border-bottom:1px solid var(--line)}
+.docs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.docs span{font-size:11px;font-weight:800;padding:5px 8px;border-radius:9px;background:rgba(255,255,255,.05)}
+.resp{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px}
+.resp em{font-style:normal;color:var(--muted)}
+.queda p{margin:3px 0 0;font-size:12px;color:var(--muted);line-height:1.4}
 .list{padding:0;overflow:hidden}
 .news{padding:15px 2px;border-bottom:1px solid var(--line)}
 .news .src{display:inline-flex;align-items:center;gap:7px;font-size:10.5px;font-weight:900;margin-bottom:8px;letter-spacing:.3px}
@@ -1877,6 +2173,7 @@ function montarHTML(dados, estado) {
     ufs: SEFAZ.ufs, nomes: SEFAZ.nomes, lacuna: CONFIG.lacunaMaxMin,
     maxComponents: CONFIG.maxComponents, version: VERSION, fontes: NEWS_SOURCES.map(f => f.name),
     alertas: prefsAlertas(), enviados: lerJSON("alertas.json", []).slice(0, 25), servico: estado.servico || null,
+    auto: CONFIG.autoAtualizarSeg || 0, restaurar: estado.restaurar || null,
     servicosAlerta: SERVICES.map(sv => ({ nome: sv.name, cat: sv.category, dominio: sv.domain, semApi: sv.type === "link" }))
       .filter(sv => !sv.semApi)
   };
@@ -1921,7 +2218,7 @@ function montarHTML(dados, estado) {
 <div class="footer">
   ${APP_NAME.toUpperCase()} v${VERSION}${DIST ? " · atualização automática" : ""}<br>
   ${DIST ? "Origem: " + DIST.origem + "<br>" : ""}
-  Status: APIs oficiais dos provedores · SEFAZ: Portal Nacional da NF-e<br>
+  Status: APIs oficiais dos provedores · SEFAZ: Monitor WebMania, IntegraNotas e Portal da NF-e<br>
   Notícias: feeds RSS dos veículos
 </div>
 
@@ -1939,6 +2236,9 @@ const DATA = ${json(dados)};
 const CFG = ${json(cfg)};
 ${linhaDoTempo.toString()}
 ${quedasDoDia.toString()}
+${avisosDoDia.toString()}
+${linhaTempoSefaz.toString()}
+${quedasSefaz.toString()}
 (${clientApp.toString()})(DATA, CFG);
 </script>
 </body>
@@ -1955,7 +2255,8 @@ function clientApp(DATA, CFG) {
   const CLS = ["gray", "green", "yellow", "red"];
   const HIST = DATA.historico || [];
   const AL = CFG.alertas;
-  const st = { aba: CFG.aba, uf: CFG.uf, ufSalva: CFG.ufSalva, grupo: "Todos", fonte: "Todos", abertos: new Set(), autAbertos: new Set() };
+  const st = { aba: CFG.aba, uf: CFG.uf, ufSalva: CFG.ufSalva, grupo: "Todos", fonte: "Todos", abertos: new Set(), autAbertos: new Set(), avFiltro: "NF-e", avAbertos: new Set() };
+  const R = CFG.restaurar; // estado da tela antes da atualização automática
 
   const hora = t => new Date(t).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
   const dur = ms => { const m = Math.max(1, Math.round(ms / 60000)); return m < 60 ? m + " min" : Math.floor(m / 60) + "h" + String(m % 60).padStart(2, "0"); };
@@ -1981,11 +2282,28 @@ function clientApp(DATA, CFG) {
   const ufsDoAut = c => CFG.ufs.filter(u => mapa[u] && mapa[u].autorizador === c);
   const nivelUF = uf => { const a = mapa[uf] && autPorCodigo(mapa[uf].autorizador); return a ? a.nivel : 0; };
   const textoSefaz = n => !sefaz.ok ? "Sem dados" : n === 1 ? "Normal" : n === 2 ? "Instável" : n === 3 ? "Fora do ar" : "Sem dados";
+  const wm = sefaz.wm || {};
+  const avisos = wm.incidentes || [];
+  const integra = sefaz.integra && sefaz.integra.ok ? sefaz.integra : null;
+  const IG_N = { normal: 1, instavel: 2, lenta: 2, parada: 3, contingencia: 2, sem_servico: 0 };
+  const IG_T = { normal: "Normal", instavel: "Instável", lenta: "Lenta", parada: "Parada", contingencia: "Contingência", sem_servico: "Sem dados" };
+  const quando = t => {
+    const d = new Date(t), hoje = new Date(); hoje.setHours(0, 0, 0, 0);
+    if (t >= hoje.getTime()) return hora(t);
+    if (t >= hoje.getTime() - 86400000) return "ontem " + hora(t);
+    return d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" }) + " " + hora(t);
+  };
+  function respHTML(uf, curto) {
+    const e = integra && integra.estados[uf];
+    if (!e) return "";
+    const n = IG_N[e.situacao] ?? 0;
+    return `<div class="resp">${pill(n, (IG_T[e.situacao] || e.situacao).toUpperCase())}<span>${e.tempo === null ? "sem tempo medido" : "resposta em " + esc(e.tempo) + " s"}</span>${curto ? "" : `<em>· SVC ${e.svc ? "disponível" : "não"}</em>`}</div>`;
+  }
 
   // ---------- linha do tempo ----------
   function tlHTML(chave, campo, opts) {
     opts = opts || {};
-    const tl = linhaDoTempo(HIST, chave, campo, Date.now(), CFG.lacuna);
+    const tl = campo === "a" ? linhaTempoSefaz(sefaz, HIST, chave, Date.now(), CFG.lacuna) : linhaDoTempo(HIST, chave, campo, Date.now(), CFG.lacuna);
     const total = tl.fim - tl.inicio;
     const pct = t => ((t - tl.inicio) / total * 100).toFixed(3);
     const segs = tl.segs.filter(s => s.nivel >= 0).map(s =>
@@ -1996,13 +2314,46 @@ function clientApp(DATA, CFG) {
   }
 
   function quedasHTML(chave, campo) {
-    const q = quedasDoDia(HIST, chave, campo, Date.now());
+    const q = campo === "a" ? quedasSefaz(sefaz, HIST, chave, Date.now()) : quedasDoDia(HIST, chave, campo, Date.now());
     if (!q.length) return `<div class="okline">✓ Nenhuma instabilidade registrada hoje</div>`;
-    return q.slice().reverse().map(e => `
+    return q.slice().reverse().map(e => {
+      const exato = e.fonte === "webmania";
+      return `
       <div class="queda"><span class="dot" style="background:${COR[e.nivel]}"></span>
-        <div><b>~${hora(e.ini)} – ${e.fim ? hora(e.fim) : "agora"}</b>
-        <small>${e.nivel === 3 ? "Fora do ar" : "Instável"} · ${dur((e.fim || Date.now()) - e.ini)}${e.fim ? "" : " · em andamento"}</small></div>
-      </div>`).join("");
+        <div><b>${exato ? "" : "~"}${quando(e.ini)} – ${e.fim ? hora(e.fim) : "agora"}</b>
+        <small>${esc(exato && e.tipo ? e.tipo : e.nivel === 3 ? "Fora do ar" : "Instável")} · ${dur((e.fim || Date.now()) - e.ini)}${e.fim ? "" : " · em andamento"}</small>
+        ${exato && e.msg ? `<p>${esc(e.msg)}</p>` : ""}</div>
+      </div>`;
+    }).join("");
+  }
+
+  // ---------- avisos (Monitor WebMania) ----------
+  if (!R) avisos.filter(i => !i.fim).forEach(i => st.avAbertos.add(i.id));
+  function avisosHTML() {
+    const lista = avisos.filter(i => st.avFiltro === "Todos" || i.doc === st.avFiltro).slice(0, 15);
+    if (!wm.ok && !avisos.length) return `<div class="empty">Monitor WebMania indisponível agora.</div>`;
+    if (!lista.length) return `<div class="empty">Nenhum aviso recente${st.avFiltro === "Todos" ? "" : " de " + esc(st.avFiltro)}.</div>`;
+    let dia = "";
+    return lista.map(i => {
+      const d = new Date(i.inicio).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit", year: "numeric" });
+      const cab = d !== dia ? `<div class="dia">${esc(d)}</div>` : "";
+      dia = d;
+      const aberto = !i.fim;
+      const ups = (i.atualizacoes || []).map(u => `<div class="up"><b>${esc(u.status || "Atualização")}</b> <span>· ${esc(quando(u.t))}</span><p>${esc(u.msg)}</p></div>`).join("");
+      return cab + `
+        <div class="av ${st.avAbertos.has(i.id) ? "open" : ""}" data-av="${esc(i.id)}">
+          <div class="r1"><span class="ic ${aberto ? (i.nivel === 3 ? "on" : "on2") : "ok"}">${aberto ? "!" : "✓"}</span>
+            <div class="grow"><b class="t">${esc(i.nome)}</b>
+            <small><span style="color:${aberto ? COR[i.nivel] : "var(--green)"};font-weight:800">${aberto ? "Em aberto" : "Resolvido"}</span> · ${i.nivel === 3 ? "Totalmente indisponível" : "Instável"} · ${esc(dur((i.fim || Date.now()) - i.inicio))}${aberto ? " até agora" : ""}</small></div></div>
+          <div class="more">${ups || `<div class="small">Início ${esc(quando(i.inicio))}${i.fim ? " · fim " + esc(quando(i.fim)) : ""}</div>`}
+            <a class="btn" href="${esc(i.url)}">Ver no Monitor WebMania ↗</a></div>
+        </div>`;
+    }).join("");
+  }
+  function outrosDocsHTML() {
+    return (wm.grupos || []).filter(g => g.doc !== "NF-e").map(g => `
+      <div class="lbl"><span>${esc(g.doc)}</span><span>${g.itens.filter(x => x.nivel >= 2).length ? g.itens.filter(x => x.nivel >= 2).length + " com problema" : "todos ok"}</span></div>
+      <div class="docs">${g.itens.map(x => `<span title="${esc(x.ufs)}" style="color:${x.nivel === 1 ? "var(--text)" : COR[x.nivel]};${x.nivel >= 2 ? "background:" + ["", "", "rgba(245,185,95,.16)", "rgba(241,107,117,.18)"][x.nivel] : ""}">${esc(x.cod)}</span>`).join("")}</div>`).join("");
   }
 
   const legenda = `<div class="legend"><span><i style="background:var(--green)"></i>Normal</span><span><i style="background:var(--yellow)"></i>Instável</span><span><i style="background:var(--red)"></i>Fora do ar</span><span><i style="background:rgba(255,255,255,.12)"></i>Sem leitura</span></div>`;
@@ -2057,7 +2408,7 @@ function clientApp(DATA, CFG) {
       <div class="hero" style="--hc:${hc}">
         <div class="row"><div class="ico">${ico}</div>
           <div><div class="ttl">${esc(titulo)}${esc(extraSefaz)}</div>
-          <div class="sub">Atualizado às ${hora(Date.parse(DATA.atualizado))} · ${monit.length} serviços · ${auts.length} autorizadores SEFAZ</div></div></div>
+          <div class="sub">Atualizado às ${hora(Date.parse(DATA.atualizado))}${CFG.auto ? " · atualiza sozinho a cada " + (CFG.auto >= 60 ? Math.round(CFG.auto / 60) + " min" : CFG.auto + " s") : ""} · ${monit.length} serviços · ${auts.length} autorizadores SEFAZ</div></div></div>
       </div>
       <div class="stats">
         <div class="stat"><b style="color:var(--green)">${cont[1]}</b><span>Normais</span></div>
@@ -2078,8 +2429,9 @@ function clientApp(DATA, CFG) {
         </div>
         ${tlHTML(info.autorizador, "a", { ticks: true })}
         <div style="margin-top:10px">${quedasHTML(info.autorizador, "a")}</div>
-        ${sefaz.desatualizado ? `<div class="err">Portal fora agora — mostrando a leitura das ${hora(Date.parse(sefaz.lidoEm))}.</div>` : ""}
-        ${!sefaz.ok && sefaz.erro ? `<div class="err">Portal da NF-e: ${esc(sefaz.erro)}</div>` : ""}
+        ${respHTML(st.uf, true) ? `<div style="margin-top:10px">${respHTML(st.uf, true)}</div>` : ""}
+        ${sefaz.desatualizado ? `<div class="err">Fontes da SEFAZ fora agora — mostrando a leitura das ${hora(Date.parse(sefaz.lidoEm))}.</div>` : ""}
+        ${!sefaz.ok && sefaz.erro ? `<div class="err">SEFAZ: ${esc(sefaz.erro)}</div>` : ""}
       </div>
 
       <div class="h2"><b>Precisa de atenção</b><small>${problemas.length + autRuins.length || ""}</small></div>
@@ -2187,7 +2539,7 @@ function clientApp(DATA, CFG) {
     const lista = auts.map(a => {
       const aberto = st.autAbertos.has(a.codigo);
       const ufs = ufsDoAut(a.codigo);
-      const nq = quedasDoDia(HIST, a.codigo, "a", Date.now()).length;
+      const nq = quedasSefaz(sefaz, HIST, a.codigo, Date.now()).length;
       return `
         <div class="aut ${aberto ? "open" : ""}" data-aut="${esc(a.codigo)}">
           <div class="row1"><span class="cd">${esc(a.codigo)}</span>
@@ -2214,33 +2566,54 @@ function clientApp(DATA, CFG) {
             <div style="margin-top:7px">${pill(n, textoSefaz(n).toUpperCase())}</div>
           </div>
         </div>
-        <div class="lbl"><span>Linha do tempo de hoje</span><span>${nLeit} leitura${nLeit === 1 ? "" : "s"}</span></div>
+        <div class="lbl"><span>Linha do tempo de hoje</span><span>${avisosDoDia(sefaz, info.autorizador, Date.now()) ? "histórico WebMania" : nLeit + " leitura" + (nLeit === 1 ? "" : "s")}</span></div>
         ${tlHTML(info.autorizador, "a", { ticks: true })}
         ${legenda}
         <div class="lbl"><span>Quedas e instabilidades</span></div>
         ${quedasHTML(info.autorizador, "a")}
-        <div class="lbl"><span>Serviços do ${esc(info.autorizador || "")}</span></div>
+        ${integra && integra.estados[uf] ? `<div class="lbl"><span>Tempo de resposta</span><span>IntegraNotas</span></div>${respHTML(uf, false)}` : ""}
+        <div class="lbl"><span>Serviços do ${esc(info.autorizador || "")}</span><span>portal NF-e</span></div>
         ${servs.length ? `<div class="svlist">${servs.map(s => `<div class="sv"><i style="background:${COR[s.nivel]}"></i><span>${esc(s.nome)}</span>${s.nivel === 0 && s.texto && s.texto !== "-" ? `<em>${esc(s.texto)}${/^\d+$/.test(s.texto) ? " s" : ""}</em>` : ""}</div>`).join("")}</div>`
-          : `<div class="small">${sefaz.ok ? "Este autorizador não aparece na tabela do portal." : "Sem dados do portal agora."}</div>`}
+          : `<div class="small">${sefaz.portalOk ? "Este autorizador não aparece na tabela do portal." : "O detalhe por serviço vem do portal oficial da NF-e, que não respondeu agora."}</div>`}
         <div class="lbl"><span>Contingência</span></div>
         <div class="sv" style="display:flex"><i style="background:${COR[cont2 ? cont2.nivel : 0]}"></i><span>${esc(info.contingencia || "—")} · ${esc(CFG.nomes[info.contingencia] || "")}</span><em>${cont2 ? esc(textoSefaz(cont2.nivel)) : "—"}</em></div>
         <div class="foot">
           ${uf === st.ufSalva ? `<span class="small">★ Este é o seu estado</span>` : `<button class="btn solid" id="salvarUF">★ Definir como meu estado</button>`}
+          <a class="btn" href="${esc(wm.pagina || "https://monitorsefaz.webmaniabr.com")}">WebMania ↗</a>
           <a class="btn" href="${esc(sefaz.fonte)}">Portal NF-e ↗</a>
         </div>
-        ${sefaz.desatualizado ? `<div class="err">Portal fora agora — mostrando a leitura das ${hora(Date.parse(sefaz.lidoEm))}.</div>` : ""}
-        ${!sefaz.ok && sefaz.erro ? `<div class="err">Portal da NF-e: ${esc(sefaz.erro)}</div>` : ""}
+        ${sefaz.desatualizado ? `<div class="err">Fontes da SEFAZ fora agora — mostrando a leitura das ${hora(Date.parse(sefaz.lidoEm))}.</div>` : ""}
+        ${!sefaz.ok && sefaz.erro ? `<div class="err">SEFAZ: ${esc(sefaz.erro)}</div>` : ""}
       </div>
+
+      <div class="h2"><b>Avisos recentes</b><small>Monitor WebMania</small></div>
+      <div class="chips" id="chips-avisos">${["NF-e", "NFC-e", "CT-e", "MDF-e", "Todos"].map(f => `<button class="chip ${f === st.avFiltro ? "active" : ""}" data-f="${f}">${f}${f !== "Todos" && avisos.some(i => i.doc === f && !i.fim) ? " •" : ""}</button>`).join("")}</div>
+      <div class="card list" id="lista-avisos">${avisosHTML()}</div>
 
       <div class="h2"><b>Estados</b><small>${sefaz.verificacao ? "portal: " + esc(sefaz.verificacao) : ""}</small></div>
       <div class="ufgrid">${grade}</div>
 
       <div class="h2"><b>Autorizadores</b><small>${autRuins.length ? autRuins.length + " com problema" : "todos ok"}</small></div>
-      <div class="card list">${lista || `<div class="empty">Sem dados do portal da NF-e.</div>`}</div>
+      <div class="card list">${lista || `<div class="empty">Sem dados da SEFAZ agora.</div>`}</div>
 
-      <div class="small" style="padding:4px 4px 0">A linha do tempo é montada pelas leituras que este app e o widget fazem durante o dia (o portal só mostra o momento atual). Trechos cinza = sem leitura. Horários de queda são aproximados ao intervalo entre leituras.</div>`;
+      ${outrosDocsHTML() ? `<div class="h2"><b>Outros documentos</b><small>Monitor WebMania</small></div><div class="card">${outrosDocsHTML()}</div>` : ""}
+
+      <div class="small" style="padding:4px 4px 0">Fontes: ${esc((sefaz.fontes || []).join(", ") || "nenhuma respondeu agora")}. O status e os avisos vêm do Monitor Sefaz da WebMania; o tempo de resposta por estado, da IntegraNotas; o detalhe por serviço, do portal oficial da NF-e. A linha do tempo usa o histórico de avisos da WebMania (horários exatos); sem ele, usa as leituras deste app e do widget (horários aproximados, cinza = sem leitura).</div>`;
 
     document.querySelectorAll("#tab-sefaz .uf").forEach(b => b.onclick = () => { st.uf = b.dataset.uf; renderSefaz(); renderResumo(); });
+    $("chips-avisos").onclick = e => {
+      const b = e.target.closest(".chip"); if (!b) return;
+      st.avFiltro = b.dataset.f;
+      document.querySelectorAll("#chips-avisos .chip").forEach(c => c.classList.toggle("active", c === b));
+      $("lista-avisos").innerHTML = avisosHTML();
+    };
+    $("lista-avisos").onclick = e => {
+      if (e.target.closest("a")) return;
+      const el = e.target.closest(".av"); if (!el) return;
+      const id = el.dataset.av;
+      st.avAbertos.has(id) ? st.avAbertos.delete(id) : st.avAbertos.add(id);
+      el.classList.toggle("open");
+    };
     document.querySelectorAll("#tab-sefaz .aut").forEach(el => el.onclick = () => {
       const c = el.dataset.aut;
       st.autAbertos.has(c) ? st.autAbertos.delete(c) : st.autAbertos.add(c);
@@ -2358,12 +2731,35 @@ function clientApp(DATA, CFG) {
   window.mostrarCarregando = () => $("btnAtualizar").classList.add("spin");
 
   if (CFG.servico) { const i = servicos.findIndex(s => s.name === CFG.servico); if (i >= 0) st.abertos.add(i); }
+  if (R) {
+    st.grupo = R.grupo || st.grupo;
+    st.fonte = R.fonte || st.fonte;
+    st.avFiltro = R.avFiltro || st.avFiltro;
+    (R.abertos || []).forEach(n => { const i = servicos.findIndex(s => s.name === n); if (i >= 0) st.abertos.add(i); });
+    (R.autAbertos || []).forEach(c => st.autAbertos.add(c));
+    (R.avAbertos || []).forEach(c => st.avAbertos.add(c));
+    $("busca-servicos").value = R.buscaS || "";
+    $("busca-noticias").value = R.buscaN || "";
+    document.querySelectorAll("#chips-grupos .chip").forEach(c => c.classList.toggle("active", c.dataset.g === st.grupo));
+    document.querySelectorAll("#chips-fontes .chip").forEach(c => c.classList.toggle("active", c.dataset.f === st.fonte));
+  }
+  // o app pergunta isto antes de atualizar sozinho: não recarrega no meio de um toque ou digitação
+  let ultimoToque = 0;
+  ["touchstart", "touchmove", "scroll", "keydown"].forEach(ev => window.addEventListener(ev, () => { ultimoToque = Date.now(); }, { passive: true }));
+  window.__estado = () => ({
+    aba: st.aba, uf: st.uf, scroll: window.scrollY, grupo: st.grupo, fonte: st.fonte, avFiltro: st.avFiltro,
+    abertos: [...st.abertos].map(i => servicos[i] && servicos[i].name).filter(Boolean),
+    autAbertos: [...st.autAbertos], avAbertos: [...st.avAbertos],
+    buscaS: $("busca-servicos").value, buscaN: $("busca-noticias").value,
+    ocupado: Date.now() - ultimoToque < 4000 || !!(document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))
+  });
   renderResumo();
   renderServicos();
   renderSefaz();
   renderAlertas();
   renderNoticias();
   mudarAba(["resumo", "servicos", "sefaz", "alertas", "noticias"].includes(st.aba) ? st.aba : "resumo");
+  if (R && R.scroll) window.scrollTo(0, R.scroll);
 }
 
 // ------------------------------------------------------------
@@ -2371,6 +2767,9 @@ function clientApp(DATA, CFG) {
 // ------------------------------------------------------------
 
 const params = args.queryParameters || {};
+// rodando pelo app Atalhos (ação "Run Script", fora do app) ou com um parâmetro do atalho
+const viaAtalho = !!config.runsWithSiri ||
+  (args.shortcutParameter !== undefined && args.shortcutParameter !== null && String(args.shortcutParameter).trim() !== "");
 const prefs = lerJSON("config.json", {});
 
 const param = lerParametro(args.widgetParameter);
@@ -2395,9 +2794,10 @@ if (config.runsInNotification) {
   await configurarM365();
   Script.complete();
 
-} else if (params.acao === "auto") {
+} else if (params.acao === "auto" || viaAtalho) {
   const { dados, anterior } = await carregarTudo({ widget: true, semNoticias: true });
   await notificarMudancas(anterior, dados);
+  if (typeof Script.setShortcutOutput === "function") Script.setShortcutOutput(textoParaAtalho(dados, ufEscolhida));
   Script.complete();
 
 } else if (params.widget) {
@@ -2415,15 +2815,18 @@ if (config.runsInNotification) {
   let ocupado = false;
   let ultimosDados = null;
 
-  async function atualizar() {
+  let rodadas = 0;
+  async function atualizar(auto) {
     if (ocupado) return;
     ocupado = true;
     try {
-      const { dados, anterior } = await carregarTudo();
+      const semNoticias = !!auto && rodadas % Math.max(1, CONFIG.noticiasACada) !== 0;
+      const { dados, anterior } = await carregarTudo({ semNoticias });
       ultimosDados = dados;
       await notificarMudancas(anterior, dados);
       await webView.loadHTML(montarHTML(dados, estado));
       estado.servico = null;
+      estado.restaurar = null;
     } catch (e) {
       console.error(e);
     } finally {
@@ -2474,8 +2877,32 @@ if (config.runsInNotification) {
   };
 
   await webView.loadHTML(htmlCarregando());
-  const fechado = webView.present(true);
+  let aberto = true;
+  const fechado = webView.present(true).then(() => { aberto = false; });
+
+  // com o painel aberto, lê tudo de novo sozinho; guarda a aba, a rolagem e o que estava aberto
+  async function autoAtualizar() {
+    if (!aberto || ocupado) return;
+    let tela = null;
+    try {
+      const r = await webView.evaluateJavaScript("window.__estado ? JSON.stringify(window.__estado()) : 'null'", false);
+      tela = JSON.parse(r || "null");
+    } catch (e) { /* página ainda carregando */ }
+    if (tela && tela.ocupado) return; // a pessoa está mexendo: tenta na próxima
+    if (tela) {
+      estado.aba = tela.aba || estado.aba;
+      if (SEFAZ.ufs.includes(tela.uf)) estado.uf = tela.uf;
+      estado.restaurar = tela;
+    }
+    rodadas++;
+    await atualizar(true);
+  }
+  const relogio = CONFIG.autoAtualizarSeg > 0 && typeof Timer !== "undefined"
+    ? Timer.schedule(CONFIG.autoAtualizarSeg * 1000, true, () => { autoAtualizar().catch(e => console.error(e)); })
+    : null;
+
   await atualizar();
   await fechado;
+  if (relogio) relogio.invalidate();
   Script.complete();
 }

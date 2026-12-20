@@ -1,6 +1,6 @@
 {
-  "versao": "4.3.3",
+  "versao": "4.4.0",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "Versão em uso no topo do painel e, no widget, a hora da atualização e a versão."
+  "notas": "SEFAZ com os avisos e o histórico do Monitor WebMania e o tempo de resposta da IntegraNotas, painel que se atualiza sozinho e execução pelo app Atalhos."
 }

@@ -4,7 +4,7 @@ Painel e widgets para iPhone, feitos no [Scriptable](https://scriptable.app), qu
 
 - status de serviços online (Cloudflare, GitHub, OpenAI, Slack, AWS, Google Cloud e outros);
 - ambiente Microsoft: Azure, Azure DevOps, Teams e Microsoft 365;
-- SEFAZ (NF-e) por estado, com a linha do tempo das quedas do dia;
+- SEFAZ (NF-e) por estado, com a linha do tempo das quedas do dia e os avisos recentes (abertos e resolvidos);
 - notícias (G1, CNN Brasil, Agência Brasil);
 - alertas por notificação, configuráveis.
 
@@ -50,8 +50,32 @@ Adicione um widget do Scriptable (pequeno, médio, grande ou na Tela Bloqueada) 
 
 No painel, abra a aba **Alertas** e ligue **Receber alertas**. Escolha os níveis (fora do ar, atenção, normalizou), a SEFAZ, o horário de silêncio e quais serviços avisar. Toque e segure uma notificação para ver o card com os detalhes.
 
-Os alertas saem quando o app, o widget ou a automação rodam. Para ler mesmo sem abrir nada, crie uma automação pessoal no app Atalhos com a ação **Abrir URLs**:
-`scriptable:///run/Monitor?acao=auto`
+Os alertas saem quando o app, o widget ou um atalho rodam. O iOS decide quando o widget atualiza (de 15 em 15 minutos a mais de 1 hora), então para conferir em horários certos use o app Atalhos, como explicado abaixo.
+
+### Rodar pelo app Atalhos
+
+1. No app **Atalhos**, vá em **Automação** → **+** → **Hora do Dia**, escolha o horário e a repetição (por exemplo, todo dia às 8:00) e marque **Executar imediatamente**.
+2. Adicione a ação **Run Script** do Scriptable, escolha o script **Monitor** e deixe **Run In App** desligado.
+3. Repita para outros horários (8:00, 8:30, 9:00…). O Atalhos não tem a opção "a cada X minutos".
+
+Rodando assim, o Monitor lê tudo sem abrir o painel, manda os alertas e devolve um resumo em texto (dá para usar em "Mostrar resultado" ou "Falar texto"), por exemplo:
+`1 fora do ar (GitHub) · SEFAZ SC: normal · 08:30`
+
+A automação antiga com **Abrir URLs** (`scriptable:///run/Monitor?acao=auto`) continua funcionando, mas abre o Scriptable na tela.
+
+### Painel aberto
+
+Com o painel aberto, ele lê tudo de novo sozinho a cada 1 minuto (as notícias a cada 5 minutos), mantendo a aba, a rolagem e o que estava aberto. Se você estiver tocando na tela ou digitando, espera a próxima volta. Para mudar o intervalo, altere `autoAtualizarSeg` no `monitor.js` (0 desliga).
+
+### Fontes da SEFAZ
+
+| Fonte | O que traz |
+|---|---|
+| [Monitor Sefaz da WebMania](https://monitorsefaz.webmaniabr.com) | Status por autorizador (NF-e, NFC-e, CT-e e MDF-e) e os avisos com histórico: quando foi identificado, se está aberto ou resolvido, a duração e as mensagens. É a fonte principal do status e da linha do tempo. |
+| [IntegraNotas](https://integranotas.com.br/doc/sefaz/monitor/nfe) | Situação e tempo de resposta de cada estado (normal, instável, lenta, parada) e se a contingência (SVC) está disponível. |
+| [Portal Nacional da NF-e](https://www.nfe.fazenda.gov.br/portal/disponibilidade.aspx) | Oficial: detalhe por serviço (autorização, consulta…) e os ambientes de contingência SVC-AN e SVC-RS. |
+
+As três são públicas, gratuitas e sem chave. Se uma falhar, o Monitor segue com as outras. A WebMania e a IntegraNotas não são oficiais. Os alertas da SEFAZ seguem o status do autorizador; o tempo de resposta da IntegraNotas aparece no painel, sem gerar alerta.
 
 ### Teams e Microsoft 365
 
@@ -66,7 +90,7 @@ A Microsoft só informa o status do Teams pelo Microsoft Graph, com login no ten
 Como o instalador e o carregador se comportam:
 
 - O instalador busca o `carregador.js` toda vez que o app abre e, no widget, no máximo de hora em hora. Se o GitHub devolver algo estranho ou não houver internet, usa a cópia salva.
-- O app confere se há versão nova toda vez que abre. O widget e a automação conferem no máximo de hora em hora.
+- O app confere se há versão nova toda vez que abre. O widget e os atalhos conferem no máximo de hora em hora.
 - O GitHub pode levar uns 5 minutos para servir o arquivo novo.
 - Sem internet, roda a última cópia baixada.
 - Uma versão com erro de sintaxe é recusada antes de substituir a cópia atual.

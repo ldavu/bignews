@@ -44,6 +44,8 @@ function modo() {
   if (config.runsInWidget || config.runsInAccessoryWidget) return "widget";
   if (config.runsInNotification) return "notificacao";
   if ((args.queryParameters || {}).acao === "auto") return "auto";
+  // app Atalhos: ação "Run Script" fora do app, ou com parâmetro
+  if (config.runsWithSiri || (args.shortcutParameter !== undefined && args.shortcutParameter !== null && String(args.shortcutParameter).trim() !== "")) return "auto";
   return "app";
 }
 
@@ -124,7 +126,9 @@ async function mostrarErro(titulo, texto) {
     d.font = Font.systemFont(11);
     d.textColor = new Color("#F5B95F");
     Script.setWidget(w);
-  } else if (!config.runsInNotification && (args.queryParameters || {}).acao !== "auto") {
+  } else if (modo() === "auto") {
+    if (typeof Script.setShortcutOutput === "function") Script.setShortcutOutput("Monitor: " + titulo);
+  } else if (!config.runsInNotification) {
     const a = new Alert();
     a.title = titulo;
     a.message = texto;
