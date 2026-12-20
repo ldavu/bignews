@@ -32,7 +32,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.3.2";
+const VERSION = "4.3.3";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -1376,9 +1376,19 @@ function cabecalho(w, rotulo, agora, nivel) {
   h.centerAlignContent();
   simbolo(h, nivel === 1 ? "checkmark.seal.fill" : nivel === 0 ? "wifi.slash" : "exclamationmark.triangle.fill", 11, corNivel(nivel));
   h.addSpacer(4);
-  txt(h, rotulo, Font.heavySystemFont(10), WC.mudo);
-  h.addSpacer();
+  // no pequeno não cabe o nome: fica só a hora e a versão
+  if (rotulo) {
+    const r = txt(h, rotulo, Font.heavySystemFont(10), WC.mudo);
+    r.lineLimit = 1;
+    r.minimumScaleFactor = 0.7;
+    h.addSpacer();
+  }
+  // hora em que estes dados foram lidos + versão em uso, bem discreta
+  simbolo(h, "arrow.clockwise", 8, WC.fraco);
+  h.addSpacer(2);
   txt(h, horaCurta(agora), Font.mediumMonospacedSystemFont(10), WC.fraco);
+  if (rotulo) h.addSpacer(4); else h.addSpacer();
+  txt(h, "v" + VERSION, Font.mediumMonospacedSystemFont(8), WC.fraco, 0.6);
 }
 
 function contadores(pilha, cont, tamanho) {
@@ -1416,9 +1426,9 @@ function textoQuedas(r) {
 }
 
 function widgetPequeno(w, dados, r, foco) {
-  const agora = new Date();
+  const agora = new Date(Date.parse(dados.atualizado) || Date.now());
   if (foco === "sefaz") {
-    cabecalho(w, "SEFAZ · NF-e", agora, r.sefazNivel);
+    cabecalho(w, null, agora, r.sefazNivel);
     w.addSpacer(8);
     txt(w, r.uf, Font.blackRoundedSystemFont(30), WC.texto);
     txt(w, r.sefazTexto, Font.boldRoundedSystemFont(15), corNivel(r.sefazNivel));
@@ -1431,7 +1441,7 @@ function widgetPequeno(w, dados, r, foco) {
     return;
   }
 
-  cabecalho(w, "MONITOR", agora, r.nivelGeral);
+  cabecalho(w, null, agora, r.nivelGeral);
   w.addSpacer(6);
   txt(w, r.titulo, Font.heavyRoundedSystemFont(19), corNivel(r.nivelGeral));
   w.addSpacer(2);
@@ -1446,7 +1456,7 @@ function widgetPequeno(w, dados, r, foco) {
 }
 
 function widgetMedio(w, dados, r, foco) {
-  const agora = new Date();
+  const agora = new Date(Date.parse(dados.atualizado) || Date.now());
   const interno = TW.m - 32;
   const largDir = Math.round(interno * 0.52);
   const largEsq = interno - largDir - 10;
@@ -1523,7 +1533,7 @@ function widgetMedio(w, dados, r, foco) {
 }
 
 function widgetGrande(w, dados, r) {
-  const agora = new Date();
+  const agora = new Date(Date.parse(dados.atualizado) || Date.now());
   const interno = TW.m - 32; // o widget grande tem a mesma largura do médio
   const largCol = Math.floor((interno - 8) / 2);
   cabecalho(w, "MONITOR DE SERVIÇOS", agora, Math.max(r.nivelGeral, r.sefazNivel));
@@ -1687,6 +1697,7 @@ body{padding:calc(14px + var(--safe-t)) 16px calc(96px + var(--safe-b));
 button,input{font-family:inherit;color:inherit}
 button{cursor:pointer}
 .top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 2px 14px}
+.ver{display:inline-block;vertical-align:middle;margin-left:6px;padding:2px 7px;border-radius:99px;font-size:11px;font-weight:700;letter-spacing:.3px;color:var(--faint);background:rgba(255,255,255,.07);font-family:ui-monospace,Menlo,monospace}
 .brand{font-size:11px;letter-spacing:2.2px;color:var(--blue);font-weight:800;text-transform:uppercase}
 h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .round{width:42px;height:42px;border-radius:50%;border:1px solid var(--line2);background:rgba(255,255,255,.04);display:grid;place-items:center;flex-shrink:0}
@@ -1883,7 +1894,7 @@ function montarHTML(dados, estado) {
 <div class="top">
   <div>
     <div class="brand">Central de status</div>
-    <h1>Monitor</h1>
+    <h1>Monitor <span class="ver" title="Versão em uso">v${VERSION}</span></h1>
   </div>
   <button class="round" id="btnAtualizar" aria-label="Atualizar">${ICONES.refresh}</button>
 </div>

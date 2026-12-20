@@ -1,6 +1,6 @@
 {
-  "versao": "4.3.2",
+  "versao": "4.3.3",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "Corrige alertas repetidos quando o widget ou o botão atualizar rodavam logo depois da última leitura."
+  "notas": "Versão em uso no topo do painel e, no widget, a hora da atualização e a versão."
 }
