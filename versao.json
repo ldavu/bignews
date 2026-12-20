@@ -1,6 +1,6 @@
 {
-  "versao": "4.4.2",
+  "versao": "4.5.0",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "Barra de carregamento mostrando cada fonte, e AWS considerando só São Paulo, N. Virgínia e os eventos globais (outras regiões aparecem como informação)."
+  "notas": "Notícias de tecnologia do Brasil e de fora (IA, big techs, chips, nuvem, segurança), filtradas por relevância, com foto e mini página traduzida ao tocar."
 }

@@ -32,7 +32,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.4.2";
+const VERSION = "4.5.0";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -42,6 +42,9 @@ const CONFIG = {
   timeoutApp: 12,          // segundos (o Scriptable usa segundos)
   timeoutWidget: 8,        // segundos
   maxNews: 40,
+  noticiasPorFonte: 8,     // no máximo N notícias de cada veículo
+  noticiasMinPontos: 3,    // filtro de relevância (ver classificarNoticia)
+  noticiasMaxHoras: 72,    // notícias mais velhas que isso saem da lista
   maxComponents: 12,
   maxIncidents: 8,
   ufPadrao: "SC",          // troque aqui ou no parâmetro do widget
@@ -152,10 +155,17 @@ const SEFAZ = {
 // FONTES DE NOTÍCIAS
 // ------------------------------------------------------------
 
+// regiao: br | mundo · lang: idioma do feed (en é traduzido)
 const NEWS_SOURCES = [
-  { name: "G1", url: "https://g1.globo.com/rss/g1/", color: "#4285F4" },
-  { name: "CNN Brasil", url: "https://www.cnnbrasil.com.br/feed/", color: "#D92B35" },
-  { name: "Agência Brasil", url: "https://agenciabrasil.ebc.com.br/rss/ultimasnoticias/feed.xml", color: "#21A179" }
+  { name: "Tecnoblog", url: "https://tecnoblog.net/noticias/feed/", color: "#1FA8E0", regiao: "br", lang: "pt" },
+  { name: "Canaltech", url: "https://canaltech.com.br/rss/", color: "#E8453C", regiao: "br", lang: "pt" },
+  { name: "Olhar Digital", url: "https://olhardigital.com.br/feed/", color: "#F2A533", regiao: "br", lang: "pt" },
+  { name: "Tecmundo", url: "https://rss.tecmundo.com.br/feed", color: "#3D8BFD", regiao: "br", lang: "pt" },
+  { name: "g1 Tecnologia", url: "https://g1.globo.com/rss/g1/tecnologia/", color: "#D9372B", regiao: "br", lang: "pt" },
+  { name: "TechCrunch", url: "https://techcrunch.com/feed/", color: "#13B35B", regiao: "mundo", lang: "en" },
+  { name: "The Verge", url: "https://www.theverge.com/rss/index.xml", color: "#A35CFF", regiao: "mundo", lang: "en" },
+  { name: "Ars Technica", url: "https://feeds.arstechnica.com/arstechnica/index", color: "#FF6A2B", regiao: "mundo", lang: "en" },
+  { name: "CNBC Tech", url: "https://www.cnbc.com/id/19854910/device/rss/rss.html", color: "#3E8EDE", regiao: "mundo", lang: "en" }
 ];
 
 // ------------------------------------------------------------
@@ -213,7 +223,7 @@ function pareceIngles(t) {
   return en > pt && (en >= 2 || s.split(/\s+/).length <= 4);
 }
 
-const TRADUTOR = { arquivo: "traducoes.json", maxNovos: 15, maxGuardados: 400, timeoutSeg: 6, googleFalhou: false, mymemoryFalhou: false };
+const TRADUTOR = { arquivo: "traducoes.json", maxNovos: 15, maxNovosNoticias: 25, maxNovosNoticiasMyMemory: 8, maxGuardados: 400, timeoutSeg: 6, googleFalhou: false, mymemoryFalhou: false };
 
 async function traduzirGoogle(t) {
   const url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=pt&dt=t&q=" + encodeURIComponent(t);
@@ -258,10 +268,66 @@ async function traduzirTexto(t) {
   return null;
 }
 
+// traduz vários textos (glossário + cache em traducoes.json; no máximo maxNovos novos por vez).
+// Uma tradução por vez: serviços, notícias e a mini página não disputam o arquivo nem o limite.
+let filaTraducao = Promise.resolve();
+// maxMyMemory: limite menor quando só o MyMemory responde (cota diária pequena)
+function traduzirVarios(textos, maxNovos, insistir, maxMyMemory) {
+  const p = filaTraducao.then(() => traduzirVariosAgora(textos, maxNovos || TRADUTOR.maxNovos, insistir, maxMyMemory));
+  filaTraducao = p.catch(() => {});
+  return p;
+}
+
+async function traduzirVariosAgora(textos, maxNovos, insistir, maxMyMemory) {
+  const guardadas = lerJSON(TRADUTOR.arquivo, {});
+  const agora = Date.now();
+  const saida = {};
+  const pendentes = [];
+  let tocou = false;
+  for (const texto of textos) {
+    if (!texto || saida[texto] !== undefined || pendentes.includes(texto)) continue;
+    const pronto = FRASES_PT[texto.trim().toLowerCase()] || (guardadas[texto] && guardadas[texto][0]);
+    if (pronto) {
+      saida[texto] = pronto;
+      if (guardadas[texto]) { guardadas[texto][1] = agora; tocou = true; }
+    } else pendentes.push(texto);
+  }
+  // nenhum tradutor respondeu há pouco: espera 5 min (a mini página insiste mesmo assim)
+  const esperar = !insistir && Date.now() < (TRADUTOR.pausaAte || 0);
+  if (pendentes.length && !esperar) {
+    const antes = TIMEOUT;
+    TIMEOUT = Math.min(TIMEOUT, TRADUTOR.timeoutSeg);
+    try {
+      let lista = pendentes.slice(0, maxNovos);
+      // o primeiro descobre qual tradutor responde; os demais vão juntos por ele
+      const primeira = await traduzirTexto(lista[0]).catch(() => null);
+      TRADUTOR.pausaAte = primeira ? 0 : Date.now() + 5 * 60000;
+      if (TRADUTOR.googleFalhou && maxMyMemory) lista = lista.slice(0, maxMyMemory);
+      const resto = [];
+      if (primeira) { // sem tradutor respondendo, nem tenta os outros textos agora
+        // até 3 por vez, para não esbarrar no limite dos tradutores gratuitos
+        const fila = lista.slice(1);
+        for (let i = 0; i < fila.length; i += 3) {
+          resto.push(...await Promise.all(fila.slice(i, i + 3).map(t => traduzirTexto(t).catch(() => null))));
+        }
+      }
+      [primeira].concat(resto).forEach((pt, i) => { if (pt) { guardadas[lista[i]] = [pt, agora]; saida[lista[i]] = pt; } });
+    } finally {
+      TIMEOUT = antes;
+    }
+  }
+  if ((pendentes.length && !esperar) || tocou) {
+    const ordem = Object.keys(guardadas).sort((a, b) => guardadas[b][1] - guardadas[a][1]).slice(0, TRADUTOR.maxGuardados);
+    const limpo = {};
+    ordem.forEach(k => { limpo[k] = guardadas[k]; });
+    salvarJSON(TRADUTOR.arquivo, limpo);
+  }
+  return saida;
+}
+
 // traduz no lugar os textos em inglês e guarda o original em <campo>Orig
 async function traduzirServicos(servicos) {
   if (!CONFIG.traduzir) return servicos;
-  const guardadas = lerJSON(TRADUTOR.arquivo, {});
   const campos = [];
   for (const s of servicos) {
     if (s.type === "link") continue;
@@ -271,53 +337,15 @@ async function traduzirServicos(servicos) {
       for (const u of inc.updates || []) campos.push([u, "body", s]);
     }
   }
-  const agora = Date.now();
-  const pendentes = [];
-  for (const c of campos) {
-    const [obj, chave] = c;
-    const texto = obj[chave];
-    if (!texto || obj[chave + "Orig"] || !pareceIngles(texto)) continue;
-    const k = texto.trim().toLowerCase();
-    const pronto = FRASES_PT[k] || (guardadas[texto] && guardadas[texto][0]);
-    if (pronto) {
-      if (guardadas[texto]) guardadas[texto][1] = agora;
-      c.push(pronto);
-    } else if (!pendentes.includes(texto)) pendentes.push(texto);
-  }
-  if (pendentes.length) {
-    const antes = TIMEOUT;
-    TIMEOUT = Math.min(TIMEOUT, TRADUTOR.timeoutSeg);
-    const lista = pendentes.slice(0, TRADUTOR.maxNovos);
-    // o primeiro descobre qual tradutor responde; os demais vão juntos por ele
-    const primeira = await traduzirTexto(lista[0]).catch(() => null);
-    const resto = [];
-    if (primeira) { // sem tradutor respondendo, nem tenta os outros textos agora
-      // até 3 por vez, para não esbarrar no limite dos tradutores gratuitos
-      const fila = lista.slice(1);
-      for (let i = 0; i < fila.length; i += 3) {
-        resto.push(...await Promise.all(fila.slice(i, i + 3).map(t => traduzirTexto(t).catch(() => null))));
-      }
-    }
-    const feitas = [primeira].concat(resto);
-    TIMEOUT = antes;
-    lista.forEach((t, i) => { if (feitas[i]) guardadas[t] = [feitas[i], agora]; });
-  }
-  let mudou = false;
-  for (const c of campos) {
-    const [obj, chave, s] = c;
-    const texto = obj[chave];
-    const pt = c[3] || (guardadas[texto] && guardadas[texto][0]);
-    if (!pt || obj[chave + "Orig"] || !pareceIngles(texto)) continue;
-    obj[chave + "Orig"] = texto;
+  const alvo = campos.filter(([obj, chave]) => obj[chave] && !obj[chave + "Orig"] && pareceIngles(obj[chave]));
+  if (!alvo.length) return servicos;
+  const mapa = await traduzirVarios(alvo.map(([obj, chave]) => obj[chave]), TRADUTOR.maxNovos);
+  for (const [obj, chave, s] of alvo) {
+    const pt = mapa[obj[chave]];
+    if (!pt) continue;
+    obj[chave + "Orig"] = obj[chave];
     obj[chave] = pt;
     s.traduzido = true;
-    mudou = true;
-  }
-  if (pendentes.length || mudou) {
-    const ordem = Object.keys(guardadas).sort((a, b) => guardadas[b][1] - guardadas[a][1]).slice(0, TRADUTOR.maxGuardados);
-    const limpo = {};
-    ordem.forEach(k => { limpo[k] = guardadas[k]; });
-    salvarJSON(TRADUTOR.arquivo, limpo);
   }
   return servicos;
 }
@@ -400,10 +428,10 @@ function urlScript(params) {
 
 let TIMEOUT = CONFIG.timeoutApp;
 
-function novaReq(url, accept, ua) {
+function novaReq(url, accept, ua, timeoutSeg) {
   const req = new Request(url);
   req.method = "GET";
-  req.timeoutInterval = TIMEOUT;
+  req.timeoutInterval = timeoutSeg || TIMEOUT;
   req.headers = { "Accept": accept || "*/*", "User-Agent": ua || UA_APP };
   return req;
 }
@@ -412,8 +440,8 @@ async function requestJSON(url) {
   return await novaReq(url, "application/json").loadJSON();
 }
 
-async function requestText(url, ua) {
-  return await novaReq(url, "*/*", ua).loadString();
+async function requestText(url, ua, timeoutSeg) {
+  return await novaReq(url, "*/*", ua, timeoutSeg).loadString();
 }
 
 // A AWS às vezes responde em UTF-16; decodifica os bytes na mão.
@@ -1575,8 +1603,140 @@ body{margin:0;padding:12px;background:#0A0F1C;color:#F1F4FA;font-family:-apple-s
 }
 
 // ------------------------------------------------------------
-// NOTÍCIAS (RSS)
+// NOTÍCIAS TECH (RSS/Atom)
 // ------------------------------------------------------------
+// Feeds de tecnologia do Brasil e de fora. Cada notícia passa por um filtro de
+// relevância (IA, big techs, chips, nuvem, segurança, Tesla/espaço) e o que é
+// oferta, loteria, tutorial ou lista de compras fica de fora.
+
+const TEMAS_NOTICIA = [
+  { id: "ia", nome: "IA",
+    re: /\b(anthropic|claude|openai|chatgpt|gpt-?\d[\w.]*|gemini|deepseek|mistral|llama|copilot|grok|xai|perplexity|midjourney|hugging ?face|llms?|intelig[êe]ncia artificial|artificial intelligence|machine learning|aprendizado de m[áa]quina|chatbots?|modelos? de (linguagem|ia)|agentes? de ia|ai agents?|generative ai|ia generativa)\b/i,
+    cs: /\b(IA|AI)\b/ },
+  { id: "chips", nome: "Chips",
+    re: /\b(nvidia|amd|intel|tsmc|qualcomm|asml|semicondutor(es)?|semiconductors?|chips?|gpus?|processador(es)?|processors?|blackwell|data ?centers?|datacenters?|supercomputador(es)?|supercomputers?)\b/i },
+  { id: "nuvem", nome: "Nuvem",
+    re: /\b(aws|amazon web services|azure|google cloud|gcp|cloudflare|github|oracle cloud|nuvem|cloud|datadog|crowdstrike|vercel|akamai|fastly|cdn)\b/i },
+  { id: "seguranca", nome: "Segurança",
+    re: /\b(hackers?|ataques? (hackers?|cibern[ée]ticos?)|ciberataques?|cyber ?attacks?|ransomware|malware|spyware|phishing|vazamentos?|vazad[oa]s?|golpistas?|data breach(es)?|breach(es)?|vulnerabilidades?|vulnerabilit(y|ies)|zero-day|exploits?|cve-\d+|ciberseguran[çc]a|cybersecurity|falhas? de seguran[çc]a|security flaws?|golpes? (digita(l|is)|virtua(l|is)|no pix|no whatsapp))\b/i },
+  { id: "bigtech", nome: "Big techs",
+    re: /\b(apple|iphones?|ipad|macos|ios \d+|microsoft|windows|google|alphabet|android|amazon|facebook|instagram|whatsapp|samsung|tiktok|bytedance|huawei|xiaomi|oracle|ibm|netflix|twitter|spotify)\b/i,
+    cs: /\b(Meta|Threads)\b/ },
+  { id: "mobilidade", nome: "Tesla & espaço",
+    re: /\b(tesla|spacex|starlink|starship|elon musk|musk|robot[áa]xis?|robotaxis?|waymo|byd|carros? el[ée]tricos?|ve[íi]culos? el[ée]tricos?|electric vehicles?|evs?|foguetes?|rockets?|sat[ée]lites?|satellites?|nasa|blue origin)\b/i }
+];
+// queda/instabilidade de serviço: ligado ao que o painel monitora (no resumo, só os termos fortes)
+const QUEDA_FORTE = /\b(fora do ar|apag[ãa]o|outages?|downtime|went down|service disruption|indispon[íi]ve(l|is))\b/i;
+const QUEDA_NOTICIA = /\b(fora do ar|instabilidade|apag[ãa]o|pane|indispon[íi]ve(l|is)|interrup[çc][ãa]o|outages?|went down|goes down|is down|are down|service disruption|downtime|queda (do|da|no|na|nos|nas|de) (servi[çc]os?|sistemas?|sites?|apps?|aplicativos?|rede|internet|servidores?))\b/i;
+const EXCLUIR_NOTICIA = /\b(desconto|descontos|ofertas?|promo[çc][ãa]o|promo[çc][õo]es|cupom|cupons|menor pre[çc]o|black friday|cyber monday|em at[ée] \d+x|\d+% off|best deals?|deals? of the day|today'?s deals?|on sale|gift guide|presentes? (tech|de natal|para)|loterias?|quina|lotof[áa]cil|mega-sena|lotomania|hor[óo]scopo|sweepstakes|giveaway|sorteio)\b/i;
+const EXCLUIR_INICIO = /^(como|veja como|saiba como|aprenda|o que (é|são|significa|acontece)|entenda|how to|what is|the best|best|os melhores|as melhores|melhor|melhores|review|análise|teste|quiz|vale a pena|ainda vale a pena)\b/i;
+const EXCLUIR_URL = /\/(achados|ofertas|promocoes|guia-de-compras|deals|shopping|reviews?|loterias?|culture|gaming)\//i;
+const EXCLUIR_CATEGORIA = /^(guia de compras|achados|ofertas|deals|loterias?|culture|gaming|reviews?|jogos)$/i;
+const CATEGORIAS_TECH = /^(ai|artificial intelligence|security|biz & it|tech|technology|tecnologia|intelig[êe]ncia artificial( \(ia\))?|seguran[çc]a|software|hardware|internet|enterprise|cloud|apps|policy|government & policy|startups)$/i;
+// nome que aparece na etiqueta da notícia
+const MARCAS_NOTICIA = ["Anthropic", "Claude", "OpenAI", "ChatGPT", "Nvidia", "Tesla", "SpaceX", "Starlink", "xAI", "Grok",
+  "Apple", "iPhone", "Microsoft", "Windows", "Google", "Gemini", "Android", "Amazon", "AWS", "Azure", "Meta", "WhatsApp",
+  "Instagram", "Cloudflare", "GitHub", "TSMC", "Intel", "AMD", "Qualcomm", "Samsung", "DeepSeek", "Mistral", "Huawei",
+  "TikTok", "Netflix", "Spotify", "Oracle", "IBM", "CrowdStrike", "Copilot", "Waymo", "BYD", "NASA", "Elon Musk"];
+
+function classificarNoticia(n) {
+  const titulo = String(n.title || "").trim();
+  const cats = n.categorias || [];
+  const resto = (n.description || "") + " " + cats.join(" · ");
+  if (EXCLUIR_URL.test(n.link || "") || EXCLUIR_NOTICIA.test(titulo) || EXCLUIR_INICIO.test(titulo) ||
+      EXCLUIR_INICIO.test(titulo.replace(/^[^:]{2,40}:\s*/, "")) ||
+      cats.some(c => EXCLUIR_CATEGORIA.test(c.trim()))) return null;
+  let pontos = 0;
+  const doTitulo = [], doTexto = [];
+  for (const t of TEMAS_NOTICIA) {
+    const bate = s => t.re.test(s) || (t.cs ? t.cs.test(s) : false);
+    if (bate(titulo)) { pontos += 3; doTitulo.push(t.id); }
+    else if (bate(resto)) { pontos += 1; doTexto.push(t.id); }
+  }
+  if (cats.some(c => CATEGORIAS_TECH.test(c.trim()))) pontos += 2;
+  const queda = QUEDA_NOTICIA.test(titulo) || QUEDA_FORTE.test(n.description || "");
+  if (queda && (doTitulo.length || doTexto.length)) pontos += 2;
+  if (pontos < CONFIG.noticiasMinPontos) return null;
+  // etiqueta: a marca que aparece primeiro no título
+  let marca = null, pos = Infinity;
+  for (const m of MARCAS_NOTICIA) {
+    const i = titulo.search(new RegExp("\\b" + m.replace(/\s/g, "\\s") + "\\b", m === "Meta" ? "" : "i"));
+    if (i >= 0 && i < pos) { marca = m; pos = i; }
+  }
+  return { pontos, temas: doTitulo.concat(doTexto), queda, marca };
+}
+
+function idNoticia(link) {
+  let h = 5381;
+  const s = String(link || "");
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return "n" + h.toString(36);
+}
+
+function atributo(tag, nome) {
+  const m = String(tag || "").match(new RegExp("\\s" + nome + "\\s*=\\s*([\"'])([^\"']*)\\1", "i"));
+  return m ? decodificar(m[2]).trim() : "";
+}
+
+// foto da notícia: media:content/thumbnail, enclosure ou a primeira <img> do texto
+function imagemDoItem(bloco) {
+  const cands = [];
+  for (const m of bloco.matchAll(/<media:(?:content|thumbnail)\b([^>]*)>/gi)) {
+    const tipo = atributo(m[1], "type") + " " + atributo(m[1], "medium");
+    if (!tipo.trim() || /image/i.test(tipo)) cands.push(atributo(m[1], "url"));
+  }
+  for (const m of bloco.matchAll(/<enclosure\b([^>]*)>/gi)) {
+    if (/image/i.test(atributo(m[1], "type") || "image")) cands.push(atributo(m[1], "url"));
+  }
+  const html = bloco.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"');
+  for (const m of html.matchAll(/<img\b[^>]*>/gi)) cands.push(atributo(m[0], "data-src") || atributo(m[0], "src"));
+  return limparImagem(cands);
+}
+
+function limparImagem(cands) {
+  for (let u of cands) {
+    u = String(u || "").trim().replace(/&amp;/g, "&");
+    if (/^\/\//.test(u)) u = "https:" + u;
+    u = u.replace(/^http:\/\//i, "https://");
+    if (!/^https:\/\//i.test(u)) continue;
+    if (/\.svg(\?|$)|\.gif(\?|$)|\/themes\/|gravatar|feedburner|pixel|1x1|spacer|emoji|\/logo|avatar|doubleclick|\/ads?\//i.test(u)) continue;
+    return u;
+  }
+  return null;
+}
+
+// "texto <b>X</b> ." vira "texto X." depois de tirar as tags
+function semEspacoAntesPontuacao(t) {
+  return String(t).replace(/\s+([.,;:!?)\]])/g, "$1").replace(/([(\[])\s+/g, "$1");
+}
+
+// primeiros parágrafos do texto (resumo breve da matéria)
+function paragrafos(html, maxCaracteres) {
+  let h = String(html || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+  if (!/<p[\s>]/i.test(h) && /&lt;p[\s&]/i.test(h)) h = decodificar(h);
+  h = h.replace(/<(script|style|noscript|figure|figcaption|aside|nav|footer|header|form|blockquote|ul|ol|table|button|svg)\b[\s\S]*?<\/\1>/gi, " ");
+  const saida = [];
+  let total = 0;
+  for (const m of h.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/gi)) {
+    const t = semEspacoAntesPontuacao(cleanText(m[1]));
+    if (t.length < 60) continue;
+    if (/^(leia (também|mais)|veja também|confira|read more|related|siga o|inscreva-se|assine|newsletter|publicidade|advertisement|image credits?|imagem:|foto:|crédito)/i.test(t)) continue;
+    if (/apareceu primeiro em|appeared first on|todos os direitos reservados|all rights reserved|cookies/i.test(t)) continue;
+    if (saida.includes(t)) continue;
+    const resta = maxCaracteres - total;
+    if (resta < 80 && saida.length) break;
+    let p = t;
+    if (p.length > resta) {
+      const corte = p.slice(0, resta);
+      const fim = Math.max(corte.lastIndexOf(". "), corte.lastIndexOf("? "), corte.lastIndexOf("! "));
+      p = fim > 60 ? corte.slice(0, fim + 1) : corte.replace(/\s+\S*$/, "") + "…";
+    }
+    saida.push(p);
+    total += p.length;
+    if (saida.length >= 3 || total >= maxCaracteres) break;
+  }
+  return saida;
+}
 
 function extractTag(xml, tag) {
   const re = new RegExp("<" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + tag + ">", "i");
@@ -1584,23 +1744,38 @@ function extractTag(xml, tag) {
   return m ? cleanText(m[1]) : "";
 }
 
+function extractBruto(xml, tag) {
+  const re = new RegExp("<" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + tag + ">", "i");
+  const m = xml.match(re);
+  return m ? m[1] : "";
+}
+
+// RSS (<item>) e Atom (<entry>)
 function parseRSS(xml, source) {
   const items = [];
-  const blocos = xml.match(/<item(?:\s[^>]*)?>[\s\S]*?<\/item>/gi) || [];
+  const blocos = xml.match(/<item(?:\s[^>]*)?>[\s\S]*?<\/item>/gi) || xml.match(/<entry(?:\s[^>]*)?>[\s\S]*?<\/entry>/gi) || [];
   for (const bloco of blocos) {
     const title = extractTag(bloco, "title");
-    const description = extractTag(bloco, "description") || extractTag(bloco, "content:encoded");
     let link = extractTag(bloco, "link");
     if (!/^https?:\/\//i.test(link)) {
-      const m = bloco.match(/<link[^>]+href=["']([^"']+)/i);
-      link = m ? m[1] : extractTag(bloco, "guid");
+      const alt = bloco.match(/<link\b[^>]*rel=["']alternate["'][^>]*>/i) || bloco.match(/<link\b[^>]*href=[^>]*>/i);
+      link = alt ? atributo(alt[0], "href") : extractTag(bloco, "guid");
     }
     if (!title || !/^https?:\/\//i.test(link)) continue;
-    const data = extractTag(bloco, "pubDate") || extractTag(bloco, "dc:date") || extractTag(bloco, "published");
+    const descBruta = extractBruto(bloco, "description") || extractBruto(bloco, "summary");
+    const corpoBruto = extractBruto(bloco, "content:encoded") || extractBruto(bloco, "content") || descBruta;
+    let description = semEspacoAntesPontuacao(cleanText(String(descBruta || corpoBruto).replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+      .replace(/<figure\b[\s\S]*?<\/figure>/gi, " ").replace(/&lt;figure[\s\S]*?&lt;\/figure&gt;/gi, " "))).replace(/\s*(O post|The post) .*?(apareceu primeiro em|appeared first on).*$/i, "").replace(/\[(…|&#8230;|\.\.\.)\]\s*$/, "…");
+    if (description.toLowerCase().startsWith(title.toLowerCase())) description = description.slice(title.length).replace(/^[\s:·–—-]+/, "");
+    const data = extractTag(bloco, "pubDate") || extractTag(bloco, "dc:date") || extractTag(bloco, "published") || extractTag(bloco, "updated");
     const ts = Date.parse(data);
+    const categorias = [];
+    for (const m of bloco.matchAll(/<category\b([^>]*)>([\s\S]*?)<\/category>/gi)) categorias.push(cleanText(m[2]));
+    for (const m of bloco.matchAll(/<category\b([^>]*?)\/>/gi)) { const t = atributo(m[1], "term"); if (t) categorias.push(t); }
     items.push({
-      title, description: description.slice(0, 450), link,
-      ts: isNaN(ts) ? null : ts, source: source.name, color: source.color
+      id: idNoticia(link), title, description: description.slice(0, 320), link,
+      corpo: paragrafos(corpoBruto, 900), img: imagemDoItem(bloco), categorias: categorias.slice(0, 8),
+      ts: isNaN(ts) ? null : ts, source: source.name, color: source.color, regiao: source.regiao, lang: source.lang
     });
   }
   return items;
@@ -1613,6 +1788,105 @@ async function fetchNewsSource(source) {
     console.log("Erro RSS " + source.name + ": " + error);
     return [];
   }
+}
+
+// junta os feeds, filtra o que é relevante e limita por fonte (uma não domina a lista)
+function selecionarNoticias(listas, agora) {
+  agora = agora || Date.now();
+  const vistos = new Set(), titulos = new Set();
+  const porFonte = {};
+  const todas = [];
+  for (const n of listas.flat().sort((a, b) => (b.ts || 0) - (a.ts || 0))) {
+    if (n.ts && agora - n.ts > CONFIG.noticiasMaxHoras * 3600000) continue;
+    const chaveT = n.title.toLowerCase().replace(/[^a-z0-9à-ú]+/g, " ").trim();
+    if (vistos.has(n.id) || titulos.has(chaveT)) continue;
+    const c = classificarNoticia(n);
+    if (!c) continue;
+    if ((porFonte[n.source] = (porFonte[n.source] || 0) + 1) > CONFIG.noticiasPorFonte) continue;
+    vistos.add(n.id); titulos.add(chaveT);
+    delete n.categorias;
+    todas.push(Object.assign(n, c));
+  }
+  return todas.slice(0, CONFIG.maxNews);
+}
+
+async function fetchAllNews(P) {
+  P = P || SEM_PROGRESSO;
+  const res = await Promise.all(NEWS_SOURCES.map(s => P.acompanhar("Notícias · " + s.name, fetchNewsSource(s), v => v.length > 0)));
+  return selecionarNoticias(res);
+}
+
+// títulos em inglês viram português (com cache); o original fica em titleOrig
+async function traduzirNoticias(lista) {
+  if (!CONFIG.traduzir) return lista;
+  const en = lista.filter(n => n.lang === "en" && !n.titleOrig);
+  if (!en.length) return lista;
+  // só com o MyMemory (cota diária pequena), poucos títulos novos por vez; o cache completa nas próximas
+  const mapa = await traduzirVarios(en.map(n => n.title), TRADUTOR.maxNovosNoticias, false, TRADUTOR.maxNovosNoticiasMyMemory);
+  for (const n of en) {
+    const pt = mapa[n.title];
+    if (pt && pt !== n.title) { n.titleOrig = n.title; n.title = pt; }
+  }
+  return lista;
+}
+
+// ---------- mini página da notícia ----------
+const MATERIAS = { arquivo: "materias.json", max: 80, timeoutSeg: 10 };
+
+function metaDaPagina(html) {
+  const metas = {};
+  for (const m of String(html).matchAll(/<meta\b[^>]*>/gi)) {
+    const k = (atributo(m[0], "property") || atributo(m[0], "name")).toLowerCase();
+    const v = atributo(m[0], "content");
+    if (k && v && !metas[k]) metas[k] = v;
+  }
+  return metas;
+}
+
+function lerPaginaMateria(html) {
+  const metas = metaDaPagina(html);
+  let trecho = String(html);
+  const ini = trecho.search(/<article\b/i), fim = trecho.lastIndexOf("</article>");
+  if (ini >= 0 && fim > ini) trecho = trecho.slice(ini, fim);
+  return {
+    img: limparImagem([metas["og:image"], metas["og:image:url"], metas["twitter:image"], metas["twitter:image:src"]]),
+    resumo: cleanText(metas["og:description"] || metas["description"] || metas["twitter:description"] || ""),
+    paras: paragrafos(trecho, 900)
+  };
+}
+
+// monta a mini página: foto, resumo em poucos parágrafos e tradução quando vier em inglês
+async function prepararMateria(n) {
+  const salvas = lerJSON(MATERIAS.arquivo, {});
+  const m = Object.assign({ id: n.id, img: n.img || null, paras: (n.corpo || []).slice(), resumo: n.description || "" }, salvas[n.id] || {});
+  m.t = Date.now();
+  if (!m.lida && (!m.img || m.paras.join(" ").length < 250)) {
+    m.lida = true;
+    try {
+      const pag = lerPaginaMateria(await requestText(n.link, UA_NAVEGADOR, MATERIAS.timeoutSeg));
+      if (!m.img && pag.img) m.img = pag.img;
+      if (pag.paras.join(" ").length > m.paras.join(" ").length) m.paras = pag.paras;
+      if (pag.resumo && pag.resumo.length > (m.resumo || "").length) m.resumo = pag.resumo;
+    } catch (e) {
+      m.erro = "Não deu para abrir a matéria agora";
+    }
+  }
+  if (!m.paras.length && m.resumo) m.paras = [m.resumo];
+  if (n.lang === "en" && CONFIG.traduzir && !m.parasPT) {
+    const textos = [n.titleOrig || n.title].concat(m.paras);
+    const mapa = await traduzirVarios(textos, 6, true);
+    const pt = m.paras.map(p => mapa[p]);
+    if (pt.every(Boolean)) { m.parasPT = pt; m.tituloPT = mapa[n.titleOrig || n.title] || n.title; }
+    else m.semTraducao = true;
+  }
+  const guardar = Object.assign({}, m);
+  delete guardar.erro; delete guardar.semTraducao;
+  salvas[n.id] = guardar;
+  const ordem = Object.keys(salvas).sort((a, b) => (salvas[b].t || 0) - (salvas[a].t || 0)).slice(0, MATERIAS.max);
+  const limpo = {};
+  ordem.forEach(k => { limpo[k] = salvas[k]; });
+  salvarJSON(MATERIAS.arquivo, limpo);
+  return m;
 }
 
 // acompanha cada consulta para a barra de carregamento (só no app)
@@ -1644,12 +1918,6 @@ function criarProgresso(enviar) {
 }
 const SEM_PROGRESSO = { add: () => ({}), fim: () => {}, acompanhar: (n, p) => p, mandar: () => {} };
 
-async function fetchAllNews(P) {
-  P = P || SEM_PROGRESSO;
-  const res = await Promise.all(NEWS_SOURCES.map(s => P.acompanhar("Notícias · " + s.name, fetchNewsSource(s), v => v.length > 0)));
-  return res.flat().sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, CONFIG.maxNews);
-}
-
 // ------------------------------------------------------------
 // CARREGAMENTO
 // ------------------------------------------------------------
@@ -1662,12 +1930,17 @@ async function carregarTudo(opcoes) {
   promessaM365 = null; // nova leitura do Graph a cada atualização
   const cache = lerJSON("cache.json", null);
 
+  const promServicos = Promise.all(SERVICES.map(s => s.type === "link" ? fetchService(s, widget, cache)
+    : P.acompanhar(s.name, fetchService(s, widget, cache), v => v.available || !!v.cache || v.type === "link")))
+    .then(lista => P.acompanhar("Tradução dos incidentes", traduzirServicos(lista)));
   const [servicos, sefaz, noticias] = await Promise.all([
-    Promise.all(SERVICES.map(s => s.type === "link" ? fetchService(s, widget, cache)
-      : P.acompanhar(s.name, fetchService(s, widget, cache), v => v.available || !!v.cache || v.type === "link")))
-      .then(lista => P.acompanhar("Tradução dos incidentes", traduzirServicos(lista))),
+    promServicos,
     fetchSefaz(P),
-    comNoticias ? fetchAllNews(P) : Promise.resolve((cache && cache.noticias) || [])
+    comNoticias
+      // os incidentes têm prioridade na tradução: os títulos das notícias vêm depois
+      ? fetchAllNews(P).then(lista => CONFIG.traduzir && lista.some(n => n.lang === "en" && !n.titleOrig)
+        ? P.acompanhar("Tradução das notícias", promServicos.catch(() => null).then(() => traduzirNoticias(lista))) : lista)
+      : Promise.resolve((cache && cache.noticias) || [])
   ]);
 
   // se a SEFAZ falhar agora, usa a última leitura boa (até 2h), marcada como desatualizada
@@ -2315,13 +2588,38 @@ h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .trad{font-size:10.5px;color:var(--faint);margin-top:10px}
 .trad a{color:var(--blue);text-decoration:none;font-weight:800}
 .list{padding:0;overflow:hidden}
-.news{padding:15px 2px;border-bottom:1px solid var(--line)}
-.news .src{display:inline-flex;align-items:center;gap:7px;font-size:10.5px;font-weight:900;margin-bottom:8px;letter-spacing:.3px}
-.news .src i{width:7px;height:7px;border-radius:50%}
-.news .t{font-size:15.5px;line-height:1.4;font-weight:850;margin-bottom:6px;color:var(--text);text-decoration:none;display:block}
-.news .d{color:var(--muted);font-size:12.5px;line-height:1.55;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
-.news .f{display:flex;justify-content:space-between;align-items:center;margin-top:9px;color:var(--faint);font-size:10.5px}
-.news .f a{color:var(--blue);font-weight:850;text-decoration:none}
+.news{display:flex;gap:12px;align-items:flex-start;padding:14px 2px;border-bottom:1px solid var(--line);cursor:pointer;-webkit-tap-highlight-color:transparent}
+.news:active{opacity:.7}
+.news .tx{flex:1;min-width:0}
+.news .src,.pg .src{display:flex;align-items:center;gap:6px;font-size:10.5px;font-weight:900;margin-bottom:7px;letter-spacing:.3px;white-space:nowrap;overflow:hidden}
+.news .src i,.pg .src i{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.news .t{font-size:15px;line-height:1.38;font-weight:850;color:var(--text);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.news .d{color:var(--muted);font-size:12.5px;line-height:1.5;margin-top:5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.news .th{width:86px;height:86px;border-radius:15px;object-fit:cover;flex-shrink:0;background:#1A2236;border:1px solid var(--line)}
+.news.curta .th{width:64px;height:64px;border-radius:13px}
+.tags{display:flex;gap:5px;flex-wrap:wrap;margin-top:8px}
+.tag{font-size:10px;font-weight:850;padding:3px 7px;border-radius:7px;background:rgba(114,171,255,.12);color:var(--blue);white-space:nowrap}
+.tag.queda{background:rgba(241,107,117,.16);color:var(--red)}
+.tag.marca{background:rgba(165,139,255,.15);color:var(--violet)}
+.tag.en{background:rgba(255,255,255,.06);color:var(--faint)}
+.sheet{position:fixed;inset:0;z-index:90;display:flex;flex-direction:column;justify-content:flex-end;background:rgba(3,5,10,.62);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);opacity:0;pointer-events:none;transition:opacity .2s}
+.sheet.on{opacity:1;pointer-events:auto}
+.pg{position:relative;background:var(--bg2);border-radius:26px 26px 0 0;max-height:93vh;overflow-y:auto;-webkit-overflow-scrolling:touch;transform:translateY(40px);transition:transform .25s;padding-bottom:calc(26px + var(--safe-b));border-top:1px solid var(--line2)}
+.sheet.on .pg{transform:none}
+.pg .foto{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:#151D2E}
+.pg .x{position:absolute;right:12px;top:12px;width:36px;height:36px;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;border:1px solid rgba(255,255,255,.15);font-size:16px;font-weight:900;z-index:2}
+.pg .alca{width:42px;height:5px;border-radius:3px;background:rgba(255,255,255,.3);position:absolute;left:50%;top:8px;transform:translateX(-50%);z-index:2}
+.pg .ct{padding:18px 20px 0}
+.pg h2{font-size:21px;line-height:1.3;margin:4px 0 6px;font-weight:900;letter-spacing:-.2px}
+.pg .txt{margin-top:16px}
+.pg .txt p{font-size:15.5px;line-height:1.62;color:#D6DDEA;margin:0 0 13px}
+.pg .sk{height:13px;border-radius:6px;background:linear-gradient(90deg,#182134,#243049,#182134);background-size:200% 100%;animation:sk 1.2s linear infinite;margin:11px 0}
+@keyframes sk{to{background-position:-200% 0}}
+.pg .acoes{display:flex;gap:10px;margin-top:8px}
+.pg .acoes .btn{flex:1;justify-content:center;padding:14px;font-size:13.5px}
+.pg .nota{font-size:11px;color:var(--faint);text-align:center;margin-top:12px;line-height:1.5}
+.pg .origbox{margin-top:10px;padding:12px 14px;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid var(--line)}
+.pg .origbox p{font-size:13px;color:var(--muted);font-style:italic;margin:0 0 8px;line-height:1.5}
 .mini-row{display:flex;align-items:center;gap:10px;padding:11px 0;border-bottom:1px solid rgba(255,255,255,.05)}
 .mini-row:last-child{border-bottom:0}
 .mini-row img{width:28px;height:28px;border-radius:9px;background:#1C2539;padding:5px}
@@ -2428,6 +2726,14 @@ function htmlCarregando() {
 </body></html>`;
 }
 
+// mini páginas já abertas (foto e resumo) das notícias que estão na lista
+function materiasDaLista(noticias) {
+  const salvas = lerJSON(MATERIAS.arquivo, {});
+  const saida = {};
+  for (const n of noticias || []) if (n.id && salvas[n.id]) saida[n.id] = salvas[n.id];
+  return saida;
+}
+
 function montarHTML(dados, estado) {
   const json = s => JSON.stringify(s)
     .replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026")
@@ -2438,7 +2744,8 @@ function montarHTML(dados, estado) {
     carregadorDesatualizado: !!(DIST && DIST.carregadorDesatualizado),
     uf: estado.uf, ufSalva: estado.ufSalva, aba: estado.aba || "resumo",
     ufs: SEFAZ.ufs, nomes: SEFAZ.nomes, lacuna: CONFIG.lacunaMaxMin,
-    maxComponents: CONFIG.maxComponents, version: VERSION, fontes: NEWS_SOURCES.map(f => f.name),
+    maxComponents: CONFIG.maxComponents, version: VERSION, temasNoticia: TEMAS_NOTICIA.map(t => ({ id: t.id, nome: t.nome })),
+    fontesNoticia: NEWS_SOURCES.map(f => f.name), materias: materiasDaLista(dados.noticias),
     alertas: prefsAlertas(), enviados: lerJSON("alertas.json", []).slice(0, 25), servico: estado.servico || null,
     auto: CONFIG.autoAtualizarSeg || 0, restaurar: estado.restaurar || null,
     servicosAlerta: SERVICES.map(sv => ({ nome: sv.name, cat: sv.category, dominio: sv.domain, semApi: sv.type === "link" }))
@@ -2477,8 +2784,10 @@ function montarHTML(dados, estado) {
 <section id="tab-alertas" class="hidden"></section>
 
 <section id="tab-noticias" class="hidden">
-  <input class="search" id="busca-noticias" placeholder="Pesquisar notícia…" autocomplete="off">
-  <div class="chips" id="chips-fontes"></div>
+  <input class="search" id="busca-noticias" placeholder="Pesquisar notícia ou empresa…" autocomplete="off">
+  <div class="chips" id="chips-regiao"></div>
+  <div class="chips" id="chips-temas"></div>
+  <div class="small" id="info-noticias" style="margin:-4px 2px 4px"></div>
   <div id="lista-noticias"></div>
 </section>
 
@@ -2486,7 +2795,7 @@ function montarHTML(dados, estado) {
   ${APP_NAME.toUpperCase()} v${VERSION}${DIST ? " · atualização automática" : ""}<br>
   ${DIST ? "Origem: " + DIST.origem + "<br>" : ""}
   Status: APIs oficiais dos provedores · SEFAZ: Monitor WebMania, IntegraNotas e Portal da NF-e<br>
-  Notícias: feeds RSS dos veículos
+  Notícias tech: ${NEWS_SOURCES.map(f => f.name).join(", ")} · filtradas por relevância
 </div>
 
 <nav class="tabbar">
@@ -2497,6 +2806,7 @@ function montarHTML(dados, estado) {
   <button data-aba="noticias">${ICONES.noticias}Notícias</button>
 </nav>
 <div class="toast" id="toast"></div>
+<div class="sheet" id="materia" aria-hidden="true"></div>
 
 <script>
 const DATA = ${json(dados)};
@@ -2522,7 +2832,7 @@ function clientApp(DATA, CFG) {
   const CLS = ["gray", "green", "yellow", "red"];
   const HIST = DATA.historico || [];
   const AL = CFG.alertas;
-  const st = { aba: CFG.aba, uf: CFG.uf, ufSalva: CFG.ufSalva, grupo: "Todos", fonte: "Todos", abertos: new Set(), autAbertos: new Set(), avFiltro: "NF-e", avAbertos: new Set() };
+  const st = { aba: CFG.aba, uf: CFG.uf, ufSalva: CFG.ufSalva, grupo: "Todos", regiao: "todas", tema: "todos", materia: null, abertos: new Set(), autAbertos: new Set(), avFiltro: "NF-e", avAbertos: new Set() };
   const R = CFG.restaurar; // estado da tela antes da atualização automática
 
   const hora = t => new Date(t).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
@@ -2668,9 +2978,8 @@ function clientApp(DATA, CFG) {
       <div class="mini-row" data-aut="${esc(a.codigo)}"><div class="logo" style="width:28px;height:28px;padding:0;display:grid;place-items:center;font-size:9px;font-weight:900">${esc(a.codigo.slice(0, 4))}</div>
         <div class="grow"><div style="font-weight:800;font-size:14px">SEFAZ ${esc(a.codigo)}</div><div class="cat">${esc(a.servicos.filter(s => s.nivel >= 2).map(s => s.nome).join(", "))}</div></div>${pill(a.nivel, a.nivel === 3 ? "FORA" : "INSTÁVEL")}</div>`).join("");
 
-    const noticias = (DATA.noticias || []).slice(0, 3).map(n => `
-      <div class="news"><div class="src" style="color:${esc(n.color)}"><i style="background:${esc(n.color)}"></i>${esc(n.source)} · <span style="color:var(--faint)">${esc(atras(n.ts))}</span></div>
-      <a class="t" href="${esc(n.link)}">${esc(n.title)}</a></div>`).join("");
+    const destaque = NOT.filter(n => n.queda).slice(0, 1);
+    const noticias = destaque.concat(NOT.filter(n => !destaque.includes(n)).slice(0, 4 - destaque.length)).map(n => itemNoticia(n, true)).join("");
 
     $("tab-resumo").innerHTML = `
       <div class="hero" style="--hc:${hc}">
@@ -2705,12 +3014,13 @@ function clientApp(DATA, CFG) {
       <div class="h2"><b>Precisa de atenção</b><small>${problemas.length + autRuins.length || ""}</small></div>
       <div class="card">${atencao || `<div class="empty" style="padding:14px">🎉 Nada a reportar. Tudo rodando.</div>`}</div>
 
-      ${noticias ? `<div class="h2"><b>Últimas notícias</b><a href="#" id="verNoticias">Ver todas →</a></div>${noticias}` : ""}`;
+      ${noticias ? `<div class="h2"><b>Notícias tech</b><a href="#" id="verNoticias">Ver todas →</a></div><div id="resumo-noticias">${noticias}</div>` : ""}`;
 
     $("verSefaz").onclick = e => { e.preventDefault(); mudarAba("sefaz"); };
     const ba = $("bannerAlertas"); if (ba) ba.onclick = () => mudarAba("alertas");
     $("cardUF").onclick = () => mudarAba("sefaz");
     const vn = $("verNoticias"); if (vn) vn.onclick = e => { e.preventDefault(); mudarAba("noticias"); };
+    const rn = $("resumo-noticias"); if (rn) rn.onclick = cliqueNoticia;
     document.querySelectorAll("#tab-resumo [data-svc]").forEach(el => el.onclick = () => {
       const i = servicos.findIndex(s => s.name === el.dataset.svc);
       st.abertos.add(i); renderServicos(); mudarAba("servicos");
@@ -2901,28 +3211,179 @@ function clientApp(DATA, CFG) {
   }
 
   // ---------- NOTÍCIAS ----------
-  $("chips-fontes").innerHTML = ["Todos"].concat(CFG.fontes).map(f => `<button class="chip ${f === "Todos" ? "active" : ""}" data-f="${esc(f)}">${esc(f)}</button>`).join("");
-  $("chips-fontes").onclick = e => {
+  const NOT = DATA.noticias || [];
+  const MAT = CFG.materias || {};
+  NOT.forEach(n => { const m = n.id && MAT[n.id]; if (m && m.img && !n.img) n.img = m.img; });
+  const TEMAS = CFG.temasNoticia || [];
+  const nomeTema = id => (TEMAS.find(t => t.id === id) || {}).nome || id;
+  const bandeira = n => n.regiao === "br" ? "🇧🇷" : n.regiao === "mundo" ? "🌎" : "";
+  const dataNoticia = t => t ? new Date(t).toLocaleString("pt-BR", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "";
+  function tagsHTML(n, max) {
+    const t = [];
+    if (n.queda) t.push(`<span class="tag queda">● Instabilidade</span>`);
+    if (n.marca) t.push(`<span class="tag marca">${esc(n.marca)}</span>`);
+    (n.temas || []).slice(0, n.marca ? 1 : 2).forEach(id => t.push(`<span class="tag">${esc(nomeTema(id))}</span>`));
+    if (n.titleOrig) t.push(`<span class="tag en">🌐 traduzido</span>`);
+    return t.slice(0, max || 4).join("");
+  }
+  function itemNoticia(n, curta) {
+    const foto = n.img ? `<img class="th" src="${esc(n.img)}" referrerpolicy="no-referrer" loading="lazy" alt="" onerror="this.remove()">` : "";
+    return `
+      <article class="news${curta ? " curta" : ""}" data-n="${esc(n.id || "")}" data-link="${esc(n.link)}">
+        <div class="tx">
+          <div class="src" style="color:${esc(n.color)}"><i style="background:${esc(n.color)}"></i>${bandeira(n)} ${esc(n.source)} <span style="color:var(--faint);font-weight:700">· ${esc(atras(n.ts))}</span></div>
+          <div class="t">${esc(n.title)}</div>
+          ${!curta && n.lang !== "en" && n.description ? `<div class="d">${esc(n.description)}</div>` : ""}
+          <div class="tags">${tagsHTML(n, curta ? 2 : 4)}</div>
+        </div>${foto}
+      </article>`;
+  }
+  function cliqueNoticia(e) {
+    const el = e.target.closest(".news");
+    if (!el) return;
+    e.preventDefault();
+    abrirMateria(el.dataset.n, el.dataset.link);
+  }
+
+  const REGIOES = [["todas", "Todas"], ["br", "🇧🇷 Brasil"], ["mundo", "🌎 Mundo"]];
+  function chipsNoticias() {
+    const conta = f => NOT.filter(f).length;
+    $("chips-regiao").innerHTML = REGIOES.map(([id, nome]) => {
+      const n = id === "todas" ? NOT.length : conta(x => x.regiao === id);
+      return `<button class="chip ${st.regiao === id ? "active" : ""}" data-r="${id}">${nome} <span style="opacity:.6">${n}</span></button>`;
+    }).join("");
+    const temas = [["todos", "Todos os temas"]].concat(
+      NOT.some(n => n.queda) ? [["queda", "● Instabilidades"]] : [],
+      TEMAS.filter(t => NOT.some(n => (n.temas || []).includes(t.id))).map(t => [t.id, t.nome]));
+    if (!temas.some(([id]) => id === st.tema)) st.tema = "todos";
+    $("chips-temas").innerHTML = temas.map(([id, nome]) =>
+      `<button class="chip ${st.tema === id ? "active" : ""}" data-t="${id}">${esc(nome)}</button>`).join("");
+  }
+  $("chips-regiao").onclick = e => {
     const b = e.target.closest(".chip"); if (!b) return;
-    st.fonte = b.dataset.f;
-    document.querySelectorAll("#chips-fontes .chip").forEach(c => c.classList.toggle("active", c === b));
-    renderNoticias();
+    st.regiao = b.dataset.r; chipsNoticias(); renderNoticias();
+  };
+  $("chips-temas").onclick = e => {
+    const b = e.target.closest(".chip"); if (!b) return;
+    st.tema = b.dataset.t; chipsNoticias(); renderNoticias();
   };
   $("busca-noticias").addEventListener("input", renderNoticias);
+  $("lista-noticias").onclick = cliqueNoticia;
 
   function renderNoticias() {
     const q = $("busca-noticias").value.toLowerCase().trim();
-    const lista = (DATA.noticias || []).filter(n =>
-      (st.fonte === "Todos" || n.source === st.fonte) &&
-      (n.title.toLowerCase().includes(q) || n.description.toLowerCase().includes(q)));
-    $("lista-noticias").innerHTML = lista.length ? lista.map(n => `
-      <article class="news">
-        <div class="src" style="color:${esc(n.color)}"><i style="background:${esc(n.color)}"></i>${esc(n.source)}</div>
-        <a class="t" href="${esc(n.link)}">${esc(n.title)}</a>
-        ${n.description ? `<div class="d">${esc(n.description)}</div>` : ""}
-        <div class="f"><span>${esc(atras(n.ts))}${n.ts ? " · " + esc(new Date(n.ts).toLocaleString("pt-BR", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })) : ""}</span><a href="${esc(n.link)}">Abrir ↗</a></div>
-      </article>`).join("") : `<div class="empty">Nenhuma notícia encontrada.</div>`;
+    const lista = NOT.filter(n =>
+      (st.regiao === "todas" || n.regiao === st.regiao) &&
+      (st.tema === "todos" || (st.tema === "queda" ? n.queda : (n.temas || []).includes(st.tema))) &&
+      (!q || [n.title, n.titleOrig, n.description, n.source, n.marca].some(t => t && String(t).toLowerCase().includes(q))));
+    const fontes = new Set(NOT.map(n => n.source)).size;
+    $("info-noticias").textContent = NOT.length
+      ? `${lista.length} de ${NOT.length} notícias · ${fontes} ${fontes === 1 ? "fonte" : "fontes"} · toque para ler o resumo`
+      : "";
+    $("lista-noticias").innerHTML = lista.length ? lista.map(n => itemNoticia(n)).join("")
+      : `<div class="empty">${NOT.length ? "Nenhuma notícia com esse filtro." : "Nenhuma notícia tech agora. Tente atualizar."}</div>`;
   }
+
+  // ---------- MINI PÁGINA DA NOTÍCIA ----------
+  const sheet = $("materia");
+  let esperaMateria = null;
+  // pronta sem pedir ao app: em português com foto e texto, ou já traduzida antes
+  const materiaLocal = (n, m) => n.lang === "en"
+    ? !!(m && m.parasPT)
+    : !!(m && m.paras && m.paras.length && (m.img || n.img)) || !!(n.img && (n.corpo || []).join(" ").length >= 250);
+
+  function abrirMateria(id, link) {
+    const n = id && NOT.find(x => x.id === id);
+    if (!n) { if (link) location.href = link; return; }
+    st.materia = id;
+    const m = MAT[id] || null;
+    const local = materiaLocal(n, m);
+    desenharMateria(n, m, !local);
+    sheet.classList.add("on");
+    sheet.setAttribute("aria-hidden", "false");
+    document.body.style.overflow = "hidden";
+    clearTimeout(esperaMateria);
+    if (!local) {
+      enviar("materia?id=" + encodeURIComponent(id));
+      // sem resposta em 25 s: mostra o que tem (resumo do feed)
+      esperaMateria = setTimeout(() => { if (st.materia === id) desenharMateria(n, MAT[id] || m, false, true); }, 25000);
+    }
+  }
+  function fecharMateria() {
+    st.materia = null;
+    clearTimeout(esperaMateria);
+    delete sheet.dataset.aberta;
+    sheet.classList.remove("on");
+    sheet.setAttribute("aria-hidden", "true");
+    document.body.style.overflow = "";
+  }
+  window.__materia = m => {
+    if (!m || !m.id) return;
+    MAT[m.id] = m;
+    const n = NOT.find(x => x.id === m.id);
+    if (!n) return;
+    if (m.img && !n.img) { n.img = m.img; renderNoticias(); renderResumo(); }
+    if (st.materia === m.id) { clearTimeout(esperaMateria); desenharMateria(n, m, false); }
+  };
+
+  function desenharMateria(n, m, carregando, demorou) {
+    const en = n.lang === "en";
+    const img = (m && m.img) || n.img;
+    const traduzida = !!(en && m && m.parasPT);
+    const titulo = (m && m.tituloPT) || n.title;
+    let paras = m ? (en ? (m.parasPT || m.paras) : m.paras) : (en ? null : n.corpo);
+    if ((!paras || !paras.length) && !en && n.description) paras = [n.description];
+    let texto;
+    if (carregando) {
+      texto = `<div class="small">${en ? "🌐 Buscando e traduzindo o resumo…" : "Buscando o resumo da matéria…"}</div>` +
+        [92, 100, 84, 96, 70].map(w => `<div class="sk" style="width:${w}%"></div>`).join("");
+    } else if (paras && paras.length) {
+      texto = paras.map(p => `<p>${esc(p)}</p>`).join("");
+    } else {
+      texto = `<p style="color:var(--muted)">Sem resumo disponível para esta notícia. Toque em “Ler matéria completa”.</p>`;
+    }
+    const avisos = [];
+    if (!carregando && en && !traduzida && paras && paras.length) avisos.push("Tradução indisponível agora — mostrando o texto original em inglês.");
+    if (!carregando && m && m.erro) avisos.push(m.erro + ".");
+    if (demorou) avisos.push("A matéria demorou a responder.");
+    const original = traduzida ? `
+          <div class="trad">🌐 Traduzido automaticamente do inglês · <a href="#" id="mtOrig">ver original</a></div>
+          <div class="origbox hidden" id="mtOrigBox"><p style="font-weight:800;font-style:normal">${esc(n.titleOrig || "")}</p>${(m.paras || []).map(p => `<p>${esc(p)}</p>`).join("")}</div>` : "";
+    sheet.innerHTML = `
+      <div class="pg" id="mtPg">
+        <div class="alca"></div>
+        <button class="x" id="mtFechar" aria-label="Fechar">✕</button>
+        ${img ? `<img class="foto" src="${esc(img)}" referrerpolicy="no-referrer" alt="" onerror="this.remove()">` : `<div style="height:54px"></div>`}
+        <div class="ct">
+          <div class="src" style="color:${esc(n.color)}"><i style="background:${esc(n.color)}"></i>${bandeira(n)} ${esc(n.source)} <span style="color:var(--faint);font-weight:700">· ${esc(atras(n.ts))} · ${esc(dataNoticia(n.ts))}</span></div>
+          <h2>${esc(titulo)}</h2>
+          <div class="tags">${tagsHTML(n, 4)}</div>
+          <div class="txt">${texto}</div>
+          ${avisos.length ? `<div class="small" style="color:var(--yellow);margin-bottom:10px">${esc(avisos.join(" "))}</div>` : ""}
+          ${original}
+          <div class="acoes" style="margin-top:16px"><a class="btn solid" href="${esc(n.link)}">Ler matéria completa ↗</a></div>
+          <div class="nota">Resumo com o começo da matéria · fonte: ${esc(n.source)}</div>
+        </div>
+      </div>`;
+    $("mtFechar").onclick = fecharMateria;
+    const o = $("mtOrig");
+    if (o) o.onclick = e => {
+      e.preventDefault();
+      const box = $("mtOrigBox");
+      box.classList.toggle("hidden");
+      o.textContent = box.classList.contains("hidden") ? "ver original" : "esconder original";
+    };
+    if (!sheet.dataset.aberta || sheet.dataset.aberta !== n.id) { $("mtPg").scrollTop = 0; sheet.dataset.aberta = n.id; }
+  }
+  sheet.addEventListener("click", e => { if (e.target === sheet) fecharMateria(); });
+  // arrastar para baixo no topo fecha
+  let toqueY = null;
+  sheet.addEventListener("touchstart", e => { const pg = $("mtPg"); toqueY = pg && pg.scrollTop <= 0 ? e.touches[0].clientY : null; }, { passive: true });
+  sheet.addEventListener("touchend", e => {
+    if (toqueY !== null && e.changedTouches[0].clientY - toqueY > 110) fecharMateria();
+    toqueY = null;
+  }, { passive: true });
+  chipsNoticias();
 
   // ---------- ALERTAS ----------
   function salvarAlertas() {
@@ -3019,7 +3480,8 @@ function clientApp(DATA, CFG) {
   if (CFG.servico) { const i = servicos.findIndex(s => s.name === CFG.servico); if (i >= 0) st.abertos.add(i); }
   if (R) {
     st.grupo = R.grupo || st.grupo;
-    st.fonte = R.fonte || st.fonte;
+    st.regiao = R.regiao || st.regiao;
+    st.tema = R.tema || st.tema;
     st.avFiltro = R.avFiltro || st.avFiltro;
     (R.abertos || []).forEach(n => { const i = servicos.findIndex(s => s.name === n); if (i >= 0) st.abertos.add(i); });
     (R.autAbertos || []).forEach(c => st.autAbertos.add(c));
@@ -3027,17 +3489,17 @@ function clientApp(DATA, CFG) {
     $("busca-servicos").value = R.buscaS || "";
     $("busca-noticias").value = R.buscaN || "";
     document.querySelectorAll("#chips-grupos .chip").forEach(c => c.classList.toggle("active", c.dataset.g === st.grupo));
-    document.querySelectorAll("#chips-fontes .chip").forEach(c => c.classList.toggle("active", c.dataset.f === st.fonte));
+    chipsNoticias();
   }
   // o app pergunta isto antes de atualizar sozinho: não recarrega no meio de um toque ou digitação
   let ultimoToque = 0;
   ["touchstart", "touchmove", "scroll", "keydown"].forEach(ev => window.addEventListener(ev, () => { ultimoToque = Date.now(); }, { passive: true }));
   window.__estado = () => ({
-    aba: st.aba, uf: st.uf, scroll: window.scrollY, grupo: st.grupo, fonte: st.fonte, avFiltro: st.avFiltro,
+    aba: st.aba, uf: st.uf, scroll: window.scrollY, grupo: st.grupo, regiao: st.regiao, tema: st.tema, avFiltro: st.avFiltro, materia: st.materia,
     abertos: [...st.abertos].map(i => servicos[i] && servicos[i].name).filter(Boolean),
     autAbertos: [...st.autAbertos], avAbertos: [...st.avAbertos],
     buscaS: $("busca-servicos").value, buscaN: $("busca-noticias").value,
-    ocupado: Date.now() - ultimoToque < 4000 || !!(document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))
+    ocupado: !!st.materia || Date.now() - ultimoToque < 4000 || !!(document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))
   });
   renderResumo();
   renderServicos();
@@ -3146,6 +3608,13 @@ if (config.runsInNotification) {
           prefs.alertas = Object.assign({}, prefs.alertas || {}, limpo);
           salvarJSON("config.json", prefs);
         } catch (e) { console.error(e); }
+      } else if (acao === "materia") {
+        const n = ultimosDados && (ultimosDados.noticias || []).find(x => x.id === qs.id);
+        if (n) {
+          prepararMateria(n)
+            .then(m => webView.evaluateJavaScript("window.__materia && window.__materia(" + JSON.stringify(m) + ")", false))
+            .catch(e => console.error(e));
+        }
       } else if (acao === "teste-alerta") {
         enviarAlertaTeste(ultimosDados).catch(e => console.error(e));
       } else if (acao === "m365") {

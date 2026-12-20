@@ -5,7 +5,7 @@ Painel e widgets para iPhone, feitos no [Scriptable](https://scriptable.app), qu
 - status de serviços online (Cloudflare, GitHub, OpenAI, Slack, AWS, Google Cloud e outros);
 - ambiente Microsoft: Azure, Azure DevOps, Teams e Microsoft 365;
 - SEFAZ (NF-e) por estado, com a linha do tempo das quedas do dia e os avisos recentes (abertos e resolvidos);
-- notícias (G1, CNN Brasil, Agência Brasil);
+- notícias de tecnologia do Brasil e de fora (IA, big techs, chips, nuvem, segurança, Tesla/SpaceX), com resumo traduzido e foto;
 - alertas por notificação, configuráveis.
 
 A atualização é automática: cada pessoa cola uma vez um instalador de 14 linhas. Ele busca tudo deste repositório (o carregador e o `monitor.js`) e mantém a versão em dia.
@@ -66,6 +66,22 @@ A automação antiga com **Abrir URLs** (`scriptable:///run/Monitor?acao=auto`) 
 ### Painel aberto
 
 Com o painel aberto, ele lê tudo de novo sozinho a cada 1 minuto (as notícias a cada 5 minutos), mantendo a aba, a rolagem e o que estava aberto. Se você estiver tocando na tela ou digitando, espera a próxima volta. Para mudar o intervalo, altere `autoAtualizarSeg` no `monitor.js` (0 desliga).
+
+### Notícias tech
+
+A aba **Notícias** junta feeds de tecnologia e mostra só o que tem a ver com o painel: IA (Anthropic, OpenAI, Google Gemini…), big techs (Apple, Microsoft, Google, Amazon, Meta…), chips (Nvidia, AMD, Intel, TSMC), nuvem (AWS, Azure, Cloudflare, GitHub), segurança (ataques, vazamentos, falhas) e Tesla/SpaceX.
+
+| Brasil | Mundo (traduzido) |
+|---|---|
+| Tecnoblog, Canaltech, Olhar Digital, Tecmundo, g1 Tecnologia | TechCrunch, The Verge, Ars Technica, CNBC Tech |
+
+- **Filtro de relevância:** cada notícia ganha pontos pelo assunto (no título vale mais). Ofertas, cupons, loterias, tutoriais ("como fazer…") e listas de compra ficam de fora. No máximo 8 notícias por veículo, das últimas 72 horas.
+- **Instabilidade:** notícia sobre queda de serviço ("fora do ar", "outage", "apagão"…) ganha a etiqueta vermelha e aparece primeiro no Resumo.
+- **Filtros:** Brasil / Mundo e por tema, além da busca (por exemplo "Nvidia").
+- **Mini página:** tocar na notícia abre um resumo breve, com foto e os primeiros parágrafos da matéria. As de fora vêm traduzidas, com **ver original**. **Ler matéria completa** abre no Safari. Quando o feed não traz foto ou texto (como o TechCrunch), o Monitor lê a página da matéria e guarda o resultado no iPhone (`materias.json`).
+- Os títulos em inglês são traduzidos na lista. Os incidentes dos serviços têm prioridade no tradutor; se só o MyMemory estiver respondendo (cota diária pequena), vão 8 títulos novos por vez e o resto entra nas próximas atualizações.
+- As notícias se atualizam ao abrir e a cada 5 minutos com o painel aberto. Com uma notícia aberta, o painel não se recarrega.
+- Para trocar os veículos, edite `NEWS_SOURCES` no `monitor.js` (aceita RSS e Atom); os temas ficam em `TEMAS_NOTICIA`.
 
 ### AWS por região
 
