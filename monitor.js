@@ -32,7 +32,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.4.0";
+const VERSION = "4.4.1";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -49,6 +49,7 @@ const CONFIG = {
   lacunaMaxMin: 45,        // sem leitura por mais que isso = cinza
   intervaloMinLeituraMin: 2,
   autoAtualizarSeg: 60,    // painel aberto: lê tudo de novo sozinho (0 = desligado)
+  traduzir: true,          // traduz para português os textos dos incidentes que vêm em inglês
   noticiasACada: 5         // no automático, notícias a cada N rodadas
 };
 
@@ -172,6 +173,150 @@ const STATUS_INCIDENTE = {
 function traduzir(valor) {
   const k = String(valor || "").toLowerCase();
   return STATUS_INCIDENTE[k] || String(valor || "");
+}
+
+// ------------------------------------------------------------
+// TRADUÇÃO AUTOMÁTICA (textos dos incidentes em inglês)
+// ------------------------------------------------------------
+// frases fixas das páginas de status: traduzidas aqui, sem internet
+const FRASES_PT = {
+  "all systems operational": "Todos os sistemas operacionais",
+  "partial system outage": "Interrupção parcial do sistema",
+  "major system outage": "Interrupção geral do sistema",
+  "minor service outage": "Pequena interrupção do serviço",
+  "major service outage": "Grande interrupção do serviço",
+  "partially degraded service": "Serviço parcialmente degradado",
+  "degraded performance": "Desempenho degradado",
+  "service under maintenance": "Serviço em manutenção",
+  "under maintenance": "Em manutenção",
+  "partial outage": "Interrupção parcial",
+  "major outage": "Interrupção total",
+  "operational": "Operacional",
+  "this incident has been resolved.": "Este incidente foi resolvido.",
+  "the issue has been resolved.": "O problema foi resolvido.",
+  "we are currently investigating this issue.": "Estamos investigando este problema.",
+  "the issue has been identified and a fix is being implemented.": "O problema foi identificado e uma correção está sendo aplicada.",
+  "a fix has been implemented and we are monitoring the results.": "Uma correção foi aplicada e estamos acompanhando os resultados.",
+  "the scheduled maintenance has been completed.": "A manutenção programada foi concluída.",
+  "scheduled maintenance is currently in progress. we will provide updates as necessary.": "A manutenção programada está em andamento. Daremos atualizações quando necessário.",
+  "the scheduled maintenance is now in progress.": "A manutenção programada está em andamento."
+};
+
+function pareceIngles(t) {
+  const s = String(t || "");
+  if (s.length < 3 || /[ãõçáéíóúâêôà]/i.test(s)) return false;
+  const en = (s.match(/\b(the|is|are|was|were|we|our|of|and|for|to|in|on|with|some|has|have|been|being|this|that|investigating|issue|issues|outage|degraded|resolved|identified|monitoring|users|customers|service|services|error|errors|elevated|impact|impacted|affected|scheduled|maintenance|partial|major|minor|system|systems|operational|delays?|latency|increased|failures?|unable|may|experience|currently|fix|implemented)\b/gi) || []).length;
+  const pt = (s.match(/\b(de|da|do|das|dos|para|não|com|uma|um|está|são|em|no|na)\b/gi) || []).length;
+  return en > pt && (en >= 2 || s.split(/\s+/).length <= 4);
+}
+
+const TRADUTOR = { arquivo: "traducoes.json", maxNovos: 15, maxGuardados: 400, timeoutSeg: 6, googleFalhou: false, mymemoryFalhou: false };
+
+async function traduzirGoogle(t) {
+  const url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=pt&dt=t&q=" + encodeURIComponent(t);
+  const j = await requestJSON(url);
+  if (!Array.isArray(j) || !Array.isArray(j[0])) throw new Error("resposta inesperada do Google");
+  const s = j[0].map(p => (p && typeof p[0] === "string" ? p[0] : "")).join("");
+  if (!s.trim()) throw new Error("tradução vazia");
+  return s;
+}
+
+// MyMemory aceita até 500 caracteres por pedido: divide por frases
+async function traduzirMyMemory(t) {
+  const partes = [];
+  let atual = "";
+  for (const frase of String(t).match(/[^.!?]+[.!?]*\s*/g) || [t]) {
+    if ((atual + frase).length > 450 && atual) { partes.push(atual); atual = ""; }
+    atual += frase.length > 450 ? frase.slice(0, 450) : frase;
+  }
+  if (atual) partes.push(atual);
+  const saida = [];
+  for (const p of partes) {
+    const j = await requestJSON("https://api.mymemory.translated.net/get?langpair=en%7Cpt-BR&q=" + encodeURIComponent(p.trim()));
+    const txt = j && j.responseData && j.responseData.translatedText;
+    if (j && (j.quotaFinished || /MYMEMORY WARNING/i.test(txt || ""))) { TRADUTOR.mymemoryFalhou = true; throw new Error("MyMemory: limite diário atingido"); }
+    if (!txt || Number(j.responseStatus) !== 200 || /QUERY LENGTH/i.test(txt)) throw new Error("MyMemory não traduziu");
+    saida.push(decodificar(txt));
+  }
+  return saida.join(" ").replace(/\s+/g, " ").trim();
+}
+
+async function traduzirTexto(t) {
+  if (!TRADUTOR.googleFalhou) {
+    try { return await traduzirGoogle(t); } catch (e) { TRADUTOR.googleFalhou = true; }
+  }
+  if (!TRADUTOR.mymemoryFalhou) {
+    try { return await traduzirMyMemory(t); } catch (e) {
+      // falha avulsa: tenta mais uma vez; limite diário já desliga o MyMemory nesta rodada
+      if (!TRADUTOR.mymemoryFalhou) { try { return await traduzirMyMemory(t); } catch (e2) { TRADUTOR.mymemoryErros = (TRADUTOR.mymemoryErros || 0) + 1; } }
+      if (TRADUTOR.mymemoryErros >= 3) TRADUTOR.mymemoryFalhou = true;
+    }
+  }
+  return null;
+}
+
+// traduz no lugar os textos em inglês e guarda o original em <campo>Orig
+async function traduzirServicos(servicos) {
+  if (!CONFIG.traduzir) return servicos;
+  const guardadas = lerJSON(TRADUTOR.arquivo, {});
+  const campos = [];
+  for (const s of servicos) {
+    if (s.type === "link") continue;
+    campos.push([s, "description", s]);
+    for (const inc of s.incidents || []) {
+      campos.push([inc, "name", s]);
+      for (const u of inc.updates || []) campos.push([u, "body", s]);
+    }
+  }
+  const agora = Date.now();
+  const pendentes = [];
+  for (const c of campos) {
+    const [obj, chave] = c;
+    const texto = obj[chave];
+    if (!texto || obj[chave + "Orig"] || !pareceIngles(texto)) continue;
+    const k = texto.trim().toLowerCase();
+    const pronto = FRASES_PT[k] || (guardadas[texto] && guardadas[texto][0]);
+    if (pronto) {
+      if (guardadas[texto]) guardadas[texto][1] = agora;
+      c.push(pronto);
+    } else if (!pendentes.includes(texto)) pendentes.push(texto);
+  }
+  if (pendentes.length) {
+    const antes = TIMEOUT;
+    TIMEOUT = Math.min(TIMEOUT, TRADUTOR.timeoutSeg);
+    const lista = pendentes.slice(0, TRADUTOR.maxNovos);
+    // o primeiro descobre qual tradutor responde; os demais vão juntos por ele
+    const primeira = await traduzirTexto(lista[0]).catch(() => null);
+    const resto = [];
+    if (primeira) { // sem tradutor respondendo, nem tenta os outros textos agora
+      // até 3 por vez, para não esbarrar no limite dos tradutores gratuitos
+      const fila = lista.slice(1);
+      for (let i = 0; i < fila.length; i += 3) {
+        resto.push(...await Promise.all(fila.slice(i, i + 3).map(t => traduzirTexto(t).catch(() => null))));
+      }
+    }
+    const feitas = [primeira].concat(resto);
+    TIMEOUT = antes;
+    lista.forEach((t, i) => { if (feitas[i]) guardadas[t] = [feitas[i], agora]; });
+  }
+  let mudou = false;
+  for (const c of campos) {
+    const [obj, chave, s] = c;
+    const texto = obj[chave];
+    const pt = c[3] || (guardadas[texto] && guardadas[texto][0]);
+    if (!pt || obj[chave + "Orig"] || !pareceIngles(texto)) continue;
+    obj[chave + "Orig"] = texto;
+    obj[chave] = pt;
+    s.traduzido = true;
+    mudou = true;
+  }
+  if (pendentes.length || mudou) {
+    const ordem = Object.keys(guardadas).sort((a, b) => guardadas[b][1] - guardadas[a][1]).slice(0, TRADUTOR.maxGuardados);
+    const limpo = {};
+    ordem.forEach(k => { limpo[k] = guardadas[k]; });
+    salvarJSON(TRADUTOR.arquivo, limpo);
+  }
+  return servicos;
 }
 
 function getSeverity(status) {
@@ -1447,7 +1592,7 @@ async function carregarTudo(opcoes) {
   const cache = lerJSON("cache.json", null);
 
   const [servicos, sefaz, noticias] = await Promise.all([
-    Promise.all(SERVICES.map(s => fetchService(s, widget, cache))),
+    Promise.all(SERVICES.map(s => fetchService(s, widget, cache))).then(traduzirServicos),
     fetchSefaz(),
     comNoticias ? fetchAllNews() : Promise.resolve((cache && cache.noticias) || [])
   ]);
@@ -2092,6 +2237,10 @@ h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .resp{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px}
 .resp em{font-style:normal;color:var(--muted)}
 .queda p{margin:3px 0 0;font-size:12px;color:var(--muted);line-height:1.4}
+.orig{display:none;margin-top:4px;color:var(--faint);font-style:italic;font-size:11.5px;line-height:1.45;font-weight:500}
+.svc.orig-on .orig{display:block}
+.trad{font-size:10.5px;color:var(--faint);margin-top:10px}
+.trad a{color:var(--blue);text-decoration:none;font-weight:800}
 .list{padding:0;overflow:hidden}
 .news{padding:15px 2px;border-bottom:1px solid var(--line)}
 .news .src{display:inline-flex;align-items:center;gap:7px;font-size:10.5px;font-weight:900;margin-bottom:8px;letter-spacing:.3px}
@@ -2272,6 +2421,7 @@ function clientApp(DATA, CFG) {
   const enviar = acao => { location.href = "monitor://" + acao; };
   const toast = msg => { const t = $("toast"); t.textContent = msg; t.classList.add("show"); setTimeout(() => t.classList.remove("show"), 1800); };
   const logo = d => `https://www.google.com/s2/favicons?domain=${encodeURIComponent(d)}&sz=128`;
+  const orig = (t, o) => o && o !== t ? `<span class="orig">${esc(o)}</span>` : "";
 
   const servicos = DATA.servicos;
   const monit = servicos.filter(s => s.type !== "link");
@@ -2484,9 +2634,9 @@ function clientApp(DATA, CFG) {
           ${s.error ? `<div class="err">Detalhe: ${esc(s.error)}</div>` : ""}`;
       } else {
         const incs = (s.incidents || []).map(inc => `
-          <div class="inc ${inc.maintenance ? "mnt" : ""}"><b>${esc(inc.name)}</b>
+          <div class="inc ${inc.maintenance ? "mnt" : ""}"><b>${esc(inc.name)}</b>${orig(inc.name, inc.nameOrig)}
             <em>${esc([inc.status, inc.impact].filter(Boolean).join(" · "))}${inc.updated ? " · " + esc(atras(Date.parse(inc.updated))) : ""}</em>
-            ${(inc.updates || []).filter(u => u.body).map(u => `<p>${esc(u.body)}</p>`).join("")}
+            ${(inc.updates || []).filter(u => u.body).map(u => `<p>${esc(u.body)}${orig(u.body, u.bodyOrig)}</p>`).join("")}
           </div>`).join("");
         const comps = (s.components || []).map(c => `
           <div class="comp"><span>${esc(c.name)}</span><b style="color:${COR[c.level]}">${esc(c.status)}</b></div>`).join("");
@@ -2496,7 +2646,8 @@ function clientApp(DATA, CFG) {
           <div class="lbl"><span>Incidentes ativos</span><span>${(s.incidents || []).length || ""}</span></div>
           ${incs || `<div class="okline">✓ Nenhum incidente ativo</div>`}
           ${comps ? `<div class="lbl"><span>Componentes</span><span>${s.componentsAfetados ? s.componentsAfetados + " de " + s.componentsTotal + " afetados" : s.componentsTotal ? s.componentsTotal + " no total" : ""}</span></div>${comps}` : ""}
-          <div class="small" style="margin-top:12px">${esc(s.description)}</div>`;
+          <div class="small" style="margin-top:12px">${esc(s.description)}${orig(s.description, s.descriptionOrig)}</div>
+          ${s.traduzido ? `<div class="trad">🌐 Traduzido automaticamente do inglês · <a href="#" data-orig="1">ver original</a></div>` : ""}`;
       }
       return `
         <article class="svc l${s.level} ${aberto ? "open" : ""}">
@@ -2515,6 +2666,14 @@ function clientApp(DATA, CFG) {
   $("lista-servicos").addEventListener("click", e => {
     const ac = e.target.closest("[data-acao]");
     if (ac) { enviar(ac.dataset.acao); return; }
+    const og = e.target.closest("[data-orig]");
+    if (og) {
+      e.preventDefault();
+      const art = og.closest(".svc");
+      art.classList.toggle("orig-on");
+      og.textContent = art.classList.contains("orig-on") ? "esconder original" : "ver original";
+      return;
+    }
     const h = e.target.closest(".svc-head"); if (!h) return;
     const i = Number(h.dataset.i);
     st.abertos.has(i) ? st.abertos.delete(i) : st.abertos.add(i);

@@ -1,6 +1,6 @@
 {
-  "versao": "4.4.0",
+  "versao": "4.4.1",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "SEFAZ com os avisos e o histórico do Monitor WebMania e o tempo de resposta da IntegraNotas, painel que se atualiza sozinho e execução pelo app Atalhos."
+  "notas": "Textos dos incidentes em inglês agora aparecem traduzidos para o português, com opção de ver o original."
 }

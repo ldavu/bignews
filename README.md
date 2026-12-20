@@ -67,6 +67,16 @@ A automação antiga com **Abrir URLs** (`scriptable:///run/Monitor?acao=auto`) 
 
 Com o painel aberto, ele lê tudo de novo sozinho a cada 1 minuto (as notícias a cada 5 minutos), mantendo a aba, a rolagem e o que estava aberto. Se você estiver tocando na tela ou digitando, espera a próxima volta. Para mudar o intervalo, altere `autoAtualizarSeg` no `monitor.js` (0 desliga).
 
+### Tradução automática
+
+Os textos dos incidentes que vêm em inglês (título, atualizações e descrição) aparecem em português. Abaixo do serviço, **ver original** mostra o texto em inglês.
+
+- Frases comuns das páginas de status são traduzidas por um glossário no próprio script, sem internet.
+- O resto vai para o tradutor do Google (gratuito, sem chave) e, se ele não responder, para o MyMemory (gratuito, até cerca de 5.000 caracteres por dia).
+- Cada texto é traduzido uma vez e fica guardado no iPhone (`traducoes.json`), então o painel atualizando a cada minuto não repete pedidos.
+- Só vão para os tradutores os textos públicos das páginas de status. Para desligar, mude `traduzir` para `false` no `monitor.js`.
+- É tradução de máquina: nomes de produto às vezes são traduzidos (por exemplo, "Actions" do GitHub vira "Ações").
+
 ### Fontes da SEFAZ
 
 | Fonte | O que traz |
