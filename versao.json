@@ -1,6 +1,6 @@
 {
-  "versao": "4.3.0",
+  "versao": "4.3.1",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "Atualização automática pelo repositório, alertas personalizáveis, Microsoft (Azure, DevOps, Teams) e SEFAZ por estado."
+  "notas": "Instalação mais simples: o próprio carregador agora também se atualiza pelo repositório."
 }

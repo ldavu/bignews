@@ -32,7 +32,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.3";
+const VERSION = "4.3.1";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -2053,7 +2053,7 @@ function clientApp(DATA, CFG) {
         <div class="stat"><b style="color:var(--muted)">${cont[0]}</b><span>Sem dados</span></div>
       </div>
 
-      ${CFG.carregadorDesatualizado ? `<div class="banner" style="border-color:rgba(245,185,95,.5)"><span style="font-size:24px">⚠️</span><div><b>Reinstale o carregador</b><small>Há uma versão nova do carregador no repositório. Copie o carregador.js de novo.</small></div></div>` : ""}
+      ${CFG.carregadorDesatualizado ? `<div class="banner" style="border-color:rgba(245,185,95,.5)"><span style="font-size:24px">⚠️</span><div><b>Reinstale o carregador</b><small>Troque o conteúdo do script Monitor pelo instalar.js do repositório (são 14 linhas).</small></div></div>` : ""}
       ${!AL.ativo ? `<div class="banner" id="bannerAlertas"><span style="font-size:24px">🔔</span><div><b>Receba alertas quando algo cair</b><small>Escolha quais serviços e níveis avisar</small></div></div>` : ""}
 
       <div class="h2"><b>SEFAZ ${esc(st.uf)}</b><a href="#" id="verSefaz">Ver estados →</a></div>

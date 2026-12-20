@@ -8,14 +8,33 @@ Painel e widgets para iPhone, feitos no [Scriptable](https://scriptable.app), qu
 - notícias (G1, CNN Brasil, Agência Brasil);
 - alertas por notificação, configuráveis.
 
-A atualização é automática: cada pessoa instala só o **carregador**, que baixa o `monitor.js` deste repositório e mantém a versão em dia.
+A atualização é automática: cada pessoa cola uma vez um instalador de 14 linhas. Ele busca tudo deste repositório (o carregador e o `monitor.js`) e mantém a versão em dia.
 
 ## Instalar no iPhone
 
 1. Instale o app **Scriptable** (App Store).
-2. Abra o arquivo [`carregador.js`](carregador.js) e toque em **Raw**. Copie todo o texto.
-3. No Scriptable, toque em **+**, cole o texto e dê o nome **Monitor** ao script. Todo mundo deve usar o mesmo nome, porque os links do widget e dos alertas usam esse nome.
-4. Rode o script uma vez com internet: ele baixa o Monitor e abre o painel.
+2. No Scriptable, toque em **+** e dê o nome **Monitor** ao script. Todo mundo deve usar o mesmo nome, porque os links do widget e dos alertas usam esse nome.
+3. Cole o código abaixo (é o mesmo do arquivo [`instalar.js`](instalar.js)) e toque em **Concluído**.
+4. Rode o script uma vez com internet: ele baixa o resto e abre o painel.
+
+```js
+// Monitor de Serviços — cole só isto no Scriptable (script com o nome "Monitor").
+// Busca o carregador no GitHub (no app sempre; no widget de hora em hora) e roda.
+const URL_C = "https://raw.githubusercontent.com/ldavu/bignews/main/carregador.js";
+const fmI = FileManager.local(), arqC = fmI.joinPath(fmI.documentsDirectory(), "monitor-carregador.js");
+const velho = !fmI.fileExists(arqC) || Date.now() - fmI.modificationDate(arqC) > 3600000;
+if (velho || !(config.runsInWidget || config.runsInAccessoryWidget)) {
+  try {
+    const r = new Request(URL_C + "?t=" + Date.now()); r.timeoutInterval = 6;
+    const c = await r.loadString();
+    if (c.includes("MONITOR DE SERVIÇOS — CARREGADOR")) fmI.writeString(arqC, c);
+  } catch (e) { console.log("Sem internet, usando a cópia salva: " + e); }
+}
+if (fmI.fileExists(arqC)) await new (Object.getPrototypeOf(async () => {}).constructor)(fmI.readString(arqC))();
+else { const a = new Alert(); a.title = "Precisa de internet na primeira vez"; a.addAction("OK"); await a.present(); }
+```
+
+Depois disso ninguém precisa copiar mais nada: as mudanças no `carregador.js` e no `monitor.js` chegam sozinhas.
 
 ### Widget
 
@@ -44,8 +63,9 @@ A Microsoft só informa o status do Teams pelo Microsoft Graph, com login no ten
 2. Aumente o número em [`versao.json`](versao.json), por exemplo de `4.3.0` para `4.3.1`, e escreva as **notas**: elas aparecem na notificação de atualização.
 3. Envie para o ramo **main**. O que está no `main` é o que todo mundo recebe.
 
-Como o carregador se comporta:
+Como o instalador e o carregador se comportam:
 
+- O instalador busca o `carregador.js` toda vez que o app abre e, no widget, no máximo de hora em hora. Se o GitHub devolver algo estranho ou não houver internet, usa a cópia salva.
 - O app confere se há versão nova toda vez que abre. O widget e a automação conferem no máximo de hora em hora.
 - O GitHub pode levar uns 5 minutos para servir o arquivo novo.
 - Sem internet, roda a última cópia baixada.
@@ -53,12 +73,13 @@ Como o carregador se comporta:
 - Se a versão nova der erro ao rodar, o carregador volta para a anterior e não baixa aquela versão de novo. Para corrigir, publique outra versão com um número maior.
 - Configurações, histórico da linha do tempo e credenciais ficam em cada iPhone e não são apagados nas atualizações.
 
-Se um dia o `carregador.js` mudar de forma incompatível, aumente `carregadorMinimo` no `versao.json`: o painel passa a pedir para reinstalar o carregador.
+O `carregador.js` pode ser alterado à vontade: quem instalou pelo `instalar.js` recebe a mudança sozinho. Quem colou o carregador inteiro, no jeito antigo, só recebe se você aumentar `carregadorMinimo` no `versao.json` e aumentar `CARREGADOR_VERSAO` no carregador: o painel passa a pedir para trocar o script pelo `instalar.js`.
 
 ## Arquivos
 
 | Arquivo | Para que serve |
 |---|---|
-| `carregador.js` | O que cada pessoa cola no Scriptable (uma vez só) |
+| `instalar.js` | O que cada pessoa cola no Scriptable (uma vez só) |
+| `carregador.js` | Baixado pelo instalador; confere a versão, baixa e roda o Monitor |
 | `monitor.js` | O Monitor completo, baixado pelo carregador |
 | `versao.json` | Número da versão publicada e as notas da atualização |
