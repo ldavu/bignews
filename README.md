@@ -52,6 +52,22 @@ No painel, abra a aba **Alertas** e ligue **Receber alertas**. Escolha os nívei
 
 Os alertas saem quando o app, o widget ou um atalho rodam. O iOS decide quando o widget atualiza (de 15 em 15 minutos a mais de 1 hora), então para conferir em horários certos use o app Atalhos, como explicado abaixo.
 
+### Alertas pelo GitHub (Bark)
+
+O iPhone só roda o Monitor quando o iOS deixa. Para avisar na hora, o próprio repositório verifica tudo a cada ~15 minutos nos servidores do GitHub (`.github/workflows/monitor.yml`) e manda um push para o app **Bark** quando algo cai ou volta. Funciona com o celular bloqueado e sem abrir nada.
+
+- O push vem com o ícone do serviço, fica marcado como urgente quando algo cai (aparece mesmo no Foco) e, ao tocar, abre o Monitor no Scriptable.
+- Usa o mesmo `monitor.js`, no modo automático. Teams e Microsoft 365 ficam de fora (as credenciais ficam só no Chaveiro do iPhone).
+- O histórico entre as verificações fica no ramo `estado`, sobrescrito a cada rodada.
+- O que avisar fica em `servidor/config.json` (mesmas opções da aba Alertas; estado da SEFAZ em `uf`).
+- O GitHub pode atrasar alguns minutos nos horários de pico. Para não parar depois de 60 dias sem commits, o fluxo se reativa uma vez por dia.
+
+Configurar (uma vez):
+1. No app Bark, copie a chave: é o trecho depois de `https://api.day.app/` no exemplo que o app mostra.
+2. No GitHub: **Settings → Secrets and variables → Actions → New repository secret**, nome `BARK_KEY`, valor = a chave.
+3. Em **Actions → Monitor (alertas no iPhone) → Run workflow**, marque "Mandar só um aviso de teste". Deve chegar "✅ Monitor no GitHub funcionando".
+4. No painel do Monitor, deixe os alertas da aba **Alertas** desligados, para não receber em dobro.
+
 ### Rodar pelo app Atalhos
 
 1. No app **Atalhos**, vá em **Automação** → **+** → **Hora do Dia**, escolha o horário e a repetição (por exemplo, todo dia às 8:00) e marque **Executar imediatamente**.
@@ -141,3 +157,6 @@ O `carregador.js` pode ser alterado à vontade: quem instalou pelo `instalar.js`
 | `carregador.js` | Baixado pelo instalador; confere a versão, baixa e roda o Monitor |
 | `monitor.js` | O Monitor completo, baixado pelo carregador |
 | `versao.json` | Número da versão publicada e as notas da atualização |
+| `servidor/rodar.js` | Roda o `monitor.js` no GitHub Actions e manda os alertas pelo Bark |
+| `servidor/config.json` | Quais alertas o GitHub manda |
+| `.github/workflows/monitor.yml` | Agenda a verificação a cada ~15 minutos |

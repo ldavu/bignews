@@ -1,0 +1,81 @@
+# Verifica os serviços e a SEFAZ a cada ~15 minutos nos servidores do GitHub
+# e avisa no iPhone pelo app Bark quando algo cai ou volta.
+# O histórico entre as rodadas fica no ramo "estado" (um commit só, sobrescrito).
+name: Monitor (alertas no iPhone)
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      teste:
+        description: "Mandar só um aviso de teste para o iPhone"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+jobs:
+  verificar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      TZ: America/Sao_Paulo
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Recuperar o estado anterior
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git clone --quiet --depth 1 --branch estado "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" estado 2>/dev/null; then
+            rm -rf estado/.git
+            echo "Estado recuperado."
+          else
+            mkdir -p estado
+            echo "Primeira rodada: sem estado anterior (nenhum alerta agora, só a leitura base)."
+          fi
+
+      - name: Verificar e avisar
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          ESTADO: estado
+          MONITOR_TESTE: ${{ inputs.teste && '1' || '0' }}
+        run: node servidor/rodar.js
+
+      # Repositórios públicos têm o agendamento pausado após 60 dias sem atividade:
+      # uma vez por dia, reativa este fluxo para ele nunca parar.
+      - name: Manter o agendamento ativo
+        if: ${{ github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          hoje="$(date +%F)"
+          if [ "$(cat estado/keepalive.txt 2>/dev/null)" != "$hoje" ]; then
+            if gh api -X PUT "repos/${{ github.repository }}/actions/workflows/monitor.yml/enable"; then
+              echo "$hoje" > estado/keepalive.txt; echo "Agendamento reativado."
+            else
+              echo "::warning::Não deu para reativar o agendamento hoje (tenta de novo na próxima rodada)."
+            fi
+          fi
+
+      - name: Guardar o estado
+        if: ${{ !inputs.teste }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd estado
+          git init --quiet -b estado
+          git add -A
+          git -c user.name="monitor-bot" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit --quiet -m "Estado do monitor $(date '+%d/%m %H:%M')"
+          git push --quiet --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" estado
