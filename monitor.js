@@ -36,7 +36,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.6.1";
+const VERSION = "4.6.2";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -64,6 +64,7 @@ const CONFIG = {
   // Serviços do Brasil (verificação ativa: o site respondeu e em quanto tempo)
   ativoLentoMinMs: 3000,   // abaixo disso nunca conta como lento
   ativoLentoFator: 3,      // lento = 3x o tempo normal do próprio site
+  ativoRedeLocalFracao: 0.4, // 40% ou mais dos sites com problema juntos = conexão de quem verifica
   // linha do tempo: soma as leituras do servidor do GitHub (servidor/rodar.js)
   repositorio: "ldavu/bignews", // "" desliga
   ramoEstado: "estado",
@@ -981,9 +982,18 @@ async function checarSite(url, timeoutSeg) {
   }
 }
 
-async function lerAtivo(service, r) {
-  const st = statsAtivo(service.name);
-  const limite = Math.min(TIMEOUT, MODO_SERVIDOR ? 12 : 10);
+// "lento" = 3x o normal daquele site (no mínimo 3 s); sem histórico ainda, 6 s
+function limiteLento(st) {
+  const tipico = st.amostras.length >= 5 ? mediana(st.amostras) : null;
+  return { tipico, limite: Math.max(CONFIG.ativoLentoMinMs, tipico ? tipico * CONFIG.ativoLentoFator : 6000) };
+}
+
+function limiteAtivoSeg() {
+  return Math.min(TIMEOUT, MODO_SERVIDOR ? 12 : 10);
+}
+
+async function medirAtivo(service, st) {
+  const limite = limiteAtivoSeg();
   let res = await checarSite(service.url, limite);
   // tenta de novo: no servidor, até 2 vezes (menos para site que nunca respondeu de lá);
   // no iPhone, 1 vez e só se a falha foi rápida, para não somar outro tempo de espera
@@ -992,55 +1002,113 @@ async function lerAtivo(service, r) {
     await pausa(MODO_SERVIDOR ? 3000 * (n + 1) : 1500);
     res = await checarSite(service.url, limite);
   }
+  return res;
+}
+
+async function lerAtivo(service, r) {
+  const st = statsAtivo(service.name);
+  const res = await medirAtivo(service, st);
+  // Pareceu lento ou fora num site que já respondeu antes: pode ser só a rede daqui
+  // ocupada (o app baixa muita coisa ao mesmo tempo) ou um soluço de segundos.
+  // Fica provisório e é conferido de novo no fim da rodada (reconferirAtivos).
+  const suspeito = st.oks > 0 && (!res.ok || res.ms >= limiteLento(st).limite);
+  aplicarAtivo(service, r, res, !suspeito);
+  if (suspeito) r.ativoPendente = res;
+}
+
+// classifica a medida; com "gravar", entra no histórico do site (ativos.json)
+function aplicarAtivo(service, r, res, gravar) {
+  const st = statsAtivo(service.name);
   const agora = Date.now();
-  r.ativo = { ms: res.ok ? res.ms : null, codigo: res.codigo || 0, em: agora, tipico: st.amostras.length >= 5 ? mediana(st.amostras) : null };
+  const { tipico, limite } = limiteLento(st);
+  r.ativo = { ms: res.ok ? res.ms : null, codigo: res.codigo || 0, em: agora, tipico };
+  if (res.conferido) r.ativo.conferido = true;
   if (res.ok) {
-    const tipico = r.ativo.tipico;
-    const lento = res.ms >= Math.max(CONFIG.ativoLentoMinMs, tipico ? tipico * CONFIG.ativoLentoFator : 6000);
+    const lento = res.ms >= limite;
     r.level = lento ? 2 : 1;
     r.description = lento
       ? "Mais lento que o normal (" + segundosTexto(res.ms) + (tipico ? "; o normal é " + segundosTexto(tipico) : "") + ")"
       : "No ar · respondeu em " + segundosTexto(res.ms);
     if (res.certificado) r.description += " · o site manda o certificado incompleto";
-    st.amostras = st.amostras.concat(Math.round(res.ms)).slice(-15);
-    st.oks = Math.min(st.oks + 1, 1e6);
-    st.falhas = 0;
-    st.falhaDesde = null;
-    st.ultimaOk = agora;
-  } else {
-    st.falhas++;
-    if (!st.falhaDesde) st.falhaDesde = agora;
-    r.ativo.erro = res.erro;
-    if (res.detalhe) r.ativo.detalhe = res.detalhe;
-    const nunca = !st.oks;
-    const longa = agora - st.falhaDesde > 12 * 3600000;
-    const confirmando = MODO_SERVIDOR && st.falhas < 2;
-    if (nunca || longa || confirmando) {
-      // sem como afirmar que caiu: bloqueio para quem está fora do Brasil, ou falha isolada
-      r.level = 0;
-      r.description = nunca
-        ? (MODO_SERVIDOR ? "Não responde ao servidor do GitHub, que fica fora do Brasil. O iPhone confere normalmente." : "Ainda não respondeu nenhuma vez daqui.") + " (" + res.erro + ")"
-        : longa ? "Sem resposta daqui há mais de 12 h: deve ser bloqueio, não queda."
-        : "Sem resposta nesta verificação (" + res.erro + "). Confirma na próxima.";
-    } else {
-      r.level = 3;
-      r.description = res.erro + (res.esgotou ? "" : " (" + res.detalhe + ")");
+    if (gravar) {
+      st.amostras = st.amostras.concat(Math.round(res.ms)).slice(-15);
+      st.oks = Math.min(st.oks + 1, 1e6);
+      st.falhas = 0;
+      st.falhaDesde = null;
+      st.ultimaOk = agora;
     }
+    r.ativo.falhas = gravar ? 0 : st.falhas;
+    return;
   }
-  r.ativo.falhas = st.falhas;
+  const falhas = st.falhas + 1, desde = st.falhaDesde || agora;
+  if (gravar) { st.falhas = falhas; st.falhaDesde = desde; }
+  r.ativo.erro = res.erro;
+  if (res.detalhe) r.ativo.detalhe = res.detalhe;
+  r.ativo.falhas = falhas;
+  const nunca = !st.oks;
+  const longa = agora - desde > 12 * 3600000;
+  // só é queda depois de 2 verificações seguidas sem resposta (no iPhone, com 2 min ou mais entre elas)
+  const confirmando = falhas < 2 || (!MODO_SERVIDOR && agora - desde < 2 * 60000);
+  if (nunca || longa || confirmando) {
+    // sem como afirmar que caiu: bloqueio para quem está fora do Brasil, ou falha isolada
+    r.level = 0;
+    r.description = nunca
+      ? (MODO_SERVIDOR ? "Não responde ao servidor do GitHub, que fica fora do Brasil. O iPhone confere normalmente." : "Ainda não respondeu nenhuma vez daqui.") + " (" + res.erro + ")"
+      : longa ? "Sem resposta daqui há mais de 12 h: deve ser bloqueio, não queda."
+      : "Sem resposta nesta verificação (" + res.erro + "). Confirma na próxima.";
+  } else {
+    r.level = 3;
+    r.description = res.erro + (res.esgotou ? "" : " (" + res.detalhe + ")");
+  }
 }
 
-// se quase todos os sites falharem juntos, o problema é a conexão de quem verifica, não os serviços
-function conferirRedeAtivos(lista) {
-  const conhecidos = lista.filter(s => s.type === "ativo" && s.ativo && ATIVOS && ATIVOS[s.name] && ATIVOS[s.name].oks > 0);
-  const falharam = conhecidos.filter(s => s.ativo.erro);
-  if (conhecidos.length >= 5 && falharam.length / conhecidos.length >= 0.6) {
-    for (const s of falharam) {
-      s.level = 0;
-      s.description = "Quase todos os sites ficaram sem resposta: parece falha da conexão daqui, não dos serviços.";
+async function emParalelo(itens, n, fn) {
+  let i = 0;
+  const trabalhar = async () => { while (i < itens.length) await fn(itens[i++]); };
+  await Promise.all(Array.from({ length: Math.min(n, itens.length) }, trabalhar));
+}
+
+// No fim da rodada, com a rede quieta, confere de novo os sites que pareceram lentos ou fora
+// e fica com a melhor das duas medidas. Se muitos deram problema juntos, o problema é a
+// conexão de quem verifica (4G fraco, rede ocupada): nada vira lento ou fora, e não sai alerta.
+async function reconferirAtivos(lista) {
+  const ativos = lista.filter(s => s.type === "ativo" && s.ativo);
+  const pend = ativos.filter(s => s.ativoPendente);
+  if (!pend.length) return false;
+  const conhecidos = ativos.filter(s => ATIVOS && ATIVOS[s.name] && ATIVOS[s.name].oks > 0);
+  if (conhecidos.length >= 5 && pend.length / conhecidos.length >= CONFIG.ativoRedeLocalFracao) {
+    for (const s of pend) {
+      const r1 = s.ativoPendente;
+      delete s.ativoPendente;
       s.ativo.redeLocal = true;
+      if (r1.ok) {
+        s.level = 1;
+        s.description = "No ar · respondeu em " + segundosTexto(r1.ms) + ". Muitos sites ficaram lentos juntos: era a conexão daqui, não o serviço.";
+      } else {
+        s.level = 0;
+        s.description = "Muitos sites ficaram sem resposta juntos: parece falha da conexão daqui, não dos serviços.";
+      }
     }
     return true;
+  }
+  const limite = Math.min(limiteAtivoSeg(), 8);
+  try {
+    await emParalelo(pend, 6, async s => {
+      const svc = SERVICES.find(x => x.name === s.name);
+      const r1 = s.ativoPendente;
+      let r2;
+      try { r2 = await checarSite(svc.url, limite); } catch (e) { r2 = r1; }
+      const melhor = Object.assign({}, r2.ok && (!r1.ok || r2.ms < r1.ms) ? r2 : r1.ok ? r1 : r2, { conferido: true });
+      delete s.ativoPendente;
+      aplicarAtivo(svc, s, melhor, true);
+    });
+  } finally {
+    // o que não deu para conferir fica com a primeira medida
+    for (const s of pend) if (s.ativoPendente) {
+      const r1 = s.ativoPendente;
+      delete s.ativoPendente;
+      aplicarAtivo(SERVICES.find(x => x.name === s.name), s, r1, true);
+    }
   }
   return false;
 }
@@ -1700,8 +1768,10 @@ async function notificarMudancas(anterior, dados) {
 
   for (const s of dados.servicos) {
     if (s.type === "link" || s.cache || p.desligados.includes(s.name)) continue;
-    const antes = anterior.s[s.name];
-    const tipo = transicao(antes, s.level);
+    // sites do Brasil: a lentidão aparece no painel, mas não vira alerta (oscila demais)
+    const nv = x => s.type === "ativo" && x === 2 ? 1 : x;
+    const antes = nv(anterior.s[s.name]);
+    const tipo = transicao(antes, nv(s.level));
     if (tipo && quis(tipo, antes)) {
       eventos.push(Object.assign({ tipo, nivel: tipo === "normalizou" ? 1 : s.level, retrato: retratoServico(s), abrir: urlScript({ aba: s.group === "Brasil" ? "brasil" : "servicos", servico: s.name }), pagina: s.page },
         tipo === "normalizou" ? duracao(s.name, "s") : {}));
@@ -2155,11 +2225,7 @@ async function carregarTudo(opcoes) {
       lista => lista.some(v => v.ativo && !v.ativo.erro))
     : Promise.resolve([]);
   const promServicos = Promise.all([promNormais, promAtivos])
-    .then(([a, b]) => {
-      conferirRedeAtivos(b);
-      if (ATIVOS) salvarJSON("ativos.json", ATIVOS);
-      return a.concat(b);
-    })
+    .then(([a, b]) => a.concat(b))
     .then(lista => P.acompanhar("Tradução dos incidentes", traduzirServicos(lista)));
   // linha do tempo do GitHub (no próprio servidor não precisa)
   const promLinhaServidor = MODO_SERVIDOR || !CONFIG.repositorio ? Promise.resolve([])
@@ -2174,6 +2240,12 @@ async function carregarTudo(opcoes) {
       : Promise.resolve((cache && cache.noticias) || []),
     promLinhaServidor.catch(() => [])
   ]);
+
+  // com a rede já quieta, confere de novo os sites do Brasil que pareceram lentos ou fora
+  const pendentes = servicos.filter(s => s.ativoPendente).length;
+  if (pendentes) await P.acompanhar("Conferindo " + pendentes + (pendentes === 1 ? " site lento ou fora" : " sites lentos ou fora"),
+    reconferirAtivos(servicos).catch(() => false), () => true);
+  if (ATIVOS) salvarJSON("ativos.json", ATIVOS);
 
   // se a SEFAZ falhar agora, usa a última leitura boa (até 2h), marcada como desatualizada
   if (!sefaz.ok && cache && cache.sefaz && cache.sefaz.ok &&

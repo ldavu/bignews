@@ -61,7 +61,7 @@ O iPhone só roda o Monitor quando o iOS deixa. Para avisar na hora, o próprio 
 - Usa o mesmo `monitor.js`, no modo automático. Teams e Microsoft 365 ficam de fora (as credenciais ficam só no Chaveiro do iPhone).
 - O histórico entre as verificações fica no ramo `estado`, sobrescrito a cada rodada.
 - O que avisar fica em `servidor/config.json` (mesmas opções da aba Alertas; estado da SEFAZ em `uf`).
-- Serviços do Brasil também avisam. Para não alarmar por uma falha isolada, a queda só vira push depois de 2 verificações seguidas sem resposta (cada uma com 3 tentativas). Sites que não respondem a quem está fora do Brasil, como o da Caixa, ficam sem alerta pelo GitHub; o iPhone continua conferindo.
+- Serviços do Brasil também avisam, só de queda (lentidão não vira push). Para não alarmar por uma falha isolada, a queda só vira push depois de 2 verificações seguidas sem resposta (cada uma com 3 tentativas e uma conferência no fim). Sites que não respondem a quem está fora do Brasil, como o da Caixa, ficam sem alerta pelo GitHub; o iPhone continua conferindo.
 - O GitHub não garante o horário: nos picos atrasa, e em fluxos novos as rodadas agendadas podem vir bem espaçadas nos primeiros dias. Para não parar depois de 60 dias sem commits, o fluxo se reativa uma vez por dia.
 
 Configurar (uma vez):
@@ -91,7 +91,12 @@ A aba **Brasil** acompanha 28 serviços que não publicam página de status: Cai
 
 - **Como mede:** verificação ativa. O Monitor pede só o cabeçalho da página (HEAD, quase sem dados) e anota se o site respondeu e em quanto tempo. **No ar** = respondeu (mesmo com bloqueio de robô, 403). **Lento** = demorou 3x o normal daquele site e mais de 3 s. **Fora** = sem resposta ou erro 5xx. Não são relatos de usuários: uma falha só no aplicativo (login, Pix, mensagens) pode não aparecer. Por isso cada serviço tem o botão **Relatos no DownBrief**, e o topo da aba leva ao **Downdetector**.
 - **Linha do tempo:** cada serviço mostra a faixa do dia (verde, amarelo, vermelho, cinza sem leitura). Tocando, abre a faixa grande com as horas, as quedas do dia com duração, o tempo de resposta e o normal do site.
-- **Cuidados contra alarme falso:** site que nunca respondeu daquele aparelho fica "sem leitura", e não "fora". Se quase todos falham juntos, o problema é a internet de quem verifica, e nada é marcado como fora. No iPhone, uma falha rápida é conferida de novo na hora.
+- **Cuidados contra alarme falso:**
+  - Site que pareceu lento ou fora é conferido de novo no fim da rodada, com a rede já quieta (o app baixa muita coisa ao mesmo tempo), e fica a melhor das duas medidas. Um pico de alguns segundos não vira problema.
+  - Queda só conta depois de 2 verificações seguidas sem resposta (no iPhone, com 2 min ou mais entre elas). Antes disso o site fica "sem leitura".
+  - Se 40% ou mais dos sites dão problema juntos, o problema é a conexão de quem verifica (4G fraco, rede ocupada): nada vira lento nem fora, e nenhum alerta sai. Essas medidas também não entram no "normal" de cada site.
+  - Lentidão aparece no painel, em amarelo, mas não vira alerta.
+  - Site que nunca respondeu daquele aparelho fica "sem leitura", e não "fora".
 - A lista fica em `SERVICES` no `monitor.js` (tipo `ativo`), e os limites em `ativoLentoMinMs` e `ativoLentoFator`.
 
 ### Linha do tempo com o GitHub

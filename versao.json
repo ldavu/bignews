@@ -1,6 +1,6 @@
 {
-  "versao": "4.6.1",
+  "versao": "4.6.2",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "Havan na aba Brasil: site, Cartão Havan (Portal do Cliente) e rastreio de pedidos, com tempo de resposta, linha do tempo do dia e relatos no DownBrief."
+  "notas": "Menos alarme falso nos sites do Brasil: o que parecer lento ou fora é conferido de novo no fim da rodada; lentidão não vira alerta; queda só depois de 2 verificações seguidas; quando muitos sites dão problema juntos, é a conexão do iPhone e nenhum alerta sai."
 }
