@@ -3919,6 +3919,7 @@ const CFG = ${jsonSeguro(pac.cfg)};
 APP(DATA, CFG);
 // dados novos com o painel aberto: troca o conteúdo sem recarregar a página (não pisca)
 requestAnimationFrame(() => requestAnimationFrame(() => { window.__pintou = true; })); // só acontece com a página visível
+["touchstart", "pointerdown"].forEach(ev => window.addEventListener(ev, () => { window.__tocou = true; }, { passive: true })); // tocou: está vendo
 window.__trocar = (dados, cfg) => {
   document.getElementById("app").innerHTML = CORPO;
   document.body.style.overflow = "";
@@ -4928,7 +4929,7 @@ function clientApp(DATA, CFG) {
     abertos: [...st.abertos].map(i => servicos[i] && servicos[i].name).filter(Boolean),
     autAbertos: [...st.autAbertos], avAbertos: [...st.avAbertos],
     buscaS: $("busca-servicos").value, buscaN: $("busca-noticias").value,
-    tocou: window.__toque > 0, pintou: !!window.__pintou,
+    tocou: !!window.__tocou, pintou: !!window.__pintou,
     ocupado: !!st.materia || Date.now() - window.__toque < 2500 || !!(document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))
   });
   renderResumo();
@@ -5037,7 +5038,7 @@ if (config.runsInNotification) {
         } catch (e) { console.error(e); }
       }
     }
-    await comPrazo(webView.loadHTML(montarHTML(dados, estado)), 15000);
+    await comPrazo(webView.loadHTML(montarHTML(dados, estado)), 6000); // os logotipos podem demorar; o painel já está montado
     if (naTela) recargas++;
     naTela = true;
     return true;
@@ -5124,14 +5125,20 @@ if (config.runsInNotification) {
 
   // A tela abre com uma página leve e só depois recebe o painel. Na 5.0.1 o painel era
   // carregado antes de a tela existir e, no iPhone, ficou todo preto.
-  await webView.loadHTML(htmlCarregando());
+  await comPrazo(webView.loadHTML(htmlCarregando()), 5000);
   const fechado = webView.present(true).then(() => { aberto = false; });
   // mostra logo o que está salvo (até 24 h) e atualiza por cima
   const salvo = dadosSalvos(24);
   if (salvo) {
     ultimosDados = salvo;
     await alarme(600).promessa; // fim da animação de abertura
-    try { await mostrar(salvo); } catch (e) { console.error(e); }
+    try {
+      await mostrar(salvo);
+      // a página avisa quando foi desenhada; se não avisar em 2 s, carrega de novo
+      let tela = await lerTela();
+      for (let i = 0; i < 8 && aberto && !(tela && tela.pintou); i++) { await alarme(250).promessa; tela = await lerTela(); }
+      if (aberto && !(tela && tela.pintou)) await mostrar(salvo);
+    } catch (e) { console.error(e); }
   }
 
   // com o painel aberto, lê de novo sozinho
