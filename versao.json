@@ -1,6 +1,6 @@
 {
-  "versao": "4.6.2",
+  "versao": "5.0.0",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
-  "notas": "Menos alarme falso nos sites do Brasil: o que parecer lento ou fora é conferido de novo no fim da rodada; lentidão não vira alerta; queda só depois de 2 verificações seguidas; quando muitos sites dão problema juntos, é a conexão do iPhone e nenhum alerta sai."
+  "notas": "Widget e painel novos. O widget ficou bem mais leve para voltar a atualizar sozinho. O painel abre na hora e atualiza sem piscar, com favoritos, mapa da SEFAZ e gráfico do tempo de resposta de cada site."
 }

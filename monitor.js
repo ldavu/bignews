@@ -36,7 +36,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "4.6.2";
+const VERSION = "5.0.0";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -44,7 +44,11 @@ const VERSION = "4.6.2";
 
 const CONFIG = {
   timeoutApp: 12,          // segundos (o Scriptable usa segundos)
-  timeoutWidget: 8,        // segundos
+  timeoutWidget: 5,        // segundos (respostas pequenas do widget)
+  prazoWidgetSeg: 11,      // o widget desenha com o que tiver chegado até aqui
+  redeMaxApp: 10,          // downloads ao mesmo tempo no painel
+  redeMaxWidget: 6,        // no widget: poucos, para caber na memória que o iOS dá
+  redeMaxServidor: 14,
   maxNews: 40,
   noticiasPorFonte: 8,     // no máximo N notícias de cada veículo
   noticiasMinPontos: 3,    // filtro de relevância (ver classificarNoticia)
@@ -55,12 +59,13 @@ const CONFIG = {
   intervaloWidgetMin: 10,  // pedido ao iOS (ele decide o momento real)
   lacunaMaxMin: 45,        // sem leitura por mais que isso = cinza
   intervaloMinLeituraMin: 2,
-  autoAtualizarSeg: 60,    // painel aberto: lê tudo de novo sozinho (0 = desligado)
+  autoAtualizarSeg: 60,    // painel aberto: atualiza sozinho (0 = desligado)
+  completaACada: 5,        // no automático: 1 leitura completa a cada N; as outras são leves
   traduzir: true,          // traduz para português os textos dos incidentes que vêm em inglês
   // AWS: regiões que contam para o status (eventos de outras regiões aparecem só como informação).
   // Eventos globais sempre contam. us-east-1 entra porque vários serviços globais dependem dela.
   awsRegioes: ["sa-east-1", "us-east-1"],
-  noticiasACada: 5,        // no automático, notícias a cada N rodadas
+  favoritosPadrao: ["Havan", "Cartão Havan", "Rastreio Havan"], // a estrela no painel troca
   // Serviços do Brasil (verificação ativa: o site respondeu e em quanto tempo)
   ativoLentoMinMs: 3000,   // abaixo disso nunca conta como lento
   ativoLentoFator: 3,      // lento = 3x o tempo normal do próprio site
@@ -69,7 +74,7 @@ const CONFIG = {
   repositorio: "ldavu/bignews", // "" desliga
   ramoEstado: "estado",
   historicoServidorMin: 5, // painel aberto: baixa de novo no máximo a cada N min
-  historicoServidorWidgetMin: 15 // widget: no máximo a cada N min (economiza dados)
+  resumoServidorMin: 10    // widget: resumo pequeno do servidor, no máximo a cada N min
 };
 
 const UA_APP = "MonitorDeServicos-iOS/" + VERSION;
@@ -81,7 +86,7 @@ const UA_NAVEGADOR =
 // ------------------------------------------------------------
 // CATÁLOGO DE SERVIÇOS
 // type: statuspage | slack | gcp | heroku | aws | link | ativo
-// heavy: resposta grande, o widget usa o último valor salvo
+// aws, gcp e m365: respostas grandes; a leitura leve (widget) usa o último valor salvo
 // ativo: sem API de status; confere se o site responde (url) e o tempo.
 //        db = página do serviço no DownBrief (relatos de usuários)
 // ------------------------------------------------------------
@@ -90,7 +95,8 @@ const SERVICES = [
   { name: "Cloudflare", category: "Nuvem", group: "Cloud", domain: "cloudflare.com", type: "statuspage",
     api: "https://www.cloudflarestatus.com/api/v2/summary.json", page: "https://www.cloudflarestatus.com/" },
   { name: "OpenAI", category: "Inteligência Artificial", group: "Desenvolvedor", domain: "openai.com", type: "statuspage",
-    api: "https://status.openai.com/api/v2/summary.json", page: "https://status.openai.com/" },
+    api: "https://status.openai.com/api/v2/summary.json", page: "https://status.openai.com/",
+    semAbertos: true }, // não tem incidents/unresolved.json (devolve uma página de erro de 350 KB); o summary é pequeno
   { name: "GitHub", category: "Desenvolvimento", group: "Desenvolvedor", domain: "github.com", type: "statuspage",
     api: "https://www.githubstatus.com/api/v2/summary.json", page: "https://www.githubstatus.com/" },
   { name: "Atlassian", category: "Desenvolvimento", group: "Desenvolvedor", domain: "atlassian.com", type: "statuspage",
@@ -101,7 +107,7 @@ const SERVICES = [
     api: "https://status.slack.com/api/v2.0.0/current", page: "https://status.slack.com/" },
   { name: "Zoom", category: "Comunicação", group: "Comunicação", domain: "zoom.us", type: "statuspage",
     api: "https://status.zoom.us/api/v2/summary.json", page: "https://status.zoom.us/" },
-  { name: "Google Cloud", category: "Nuvem", group: "Cloud", domain: "cloud.google.com", type: "gcp", heavy: true,
+  { name: "Google Cloud", category: "Nuvem", group: "Cloud", domain: "cloud.google.com", type: "gcp",
     api: "https://status.cloud.google.com/incidents.json", page: "https://status.cloud.google.com/" },
   { name: "AWS", category: "Nuvem", group: "Cloud", domain: "aws.amazon.com", type: "aws",
     api: "https://health.aws.amazon.com/public/currentevents", page: "https://health.aws.amazon.com/health/status" },
@@ -239,7 +245,7 @@ function traduzir(valor) {
 // ------------------------------------------------------------
 // frases fixas das páginas de status: traduzidas aqui, sem internet
 const FRASES_PT = {
-  "all systems operational": "Todos os sistemas operacionais",
+  "all systems operational": "Tudo funcionando",
   "partial system outage": "Interrupção parcial do sistema",
   "major system outage": "Interrupção geral do sistema",
   "minor service outage": "Pequena interrupção do serviço",
@@ -474,6 +480,34 @@ function urlScript(params) {
 
 let TIMEOUT = CONFIG.timeoutApp;
 
+// Fila de downloads: no máximo "max" ao mesmo tempo. Dezenas de pedidos juntos
+// congestionam o 4G (e os sites parecem lentos) e estouram a memória do widget.
+let REDE = null;
+abrirRede(CONFIG.redeMaxApp);
+
+function abrirRede(max) {
+  REDE = { max, ativos: 0, espera: [], fechada: false };
+  return REDE;
+}
+
+function fecharRede(rede) {
+  rede.fechada = true;
+  rede.espera.splice(0).forEach(f => f.nao(new Error("fora do prazo desta rodada")));
+}
+
+async function comVaga(fn) {
+  const rede = REDE;
+  if (rede.fechada) throw new Error("fora do prazo desta rodada");
+  if (rede.ativos >= rede.max) await new Promise((sim, nao) => rede.espera.push({ sim, nao }));
+  else rede.ativos++;
+  try {
+    return await fn();
+  } finally {
+    const prox = rede.espera.shift();
+    if (prox) prox.sim(); else rede.ativos--;
+  }
+}
+
 function novaReq(url, accept, ua, timeoutSeg) {
   const req = new Request(url);
   req.method = "GET";
@@ -483,11 +517,11 @@ function novaReq(url, accept, ua, timeoutSeg) {
 }
 
 async function requestJSON(url) {
-  return await novaReq(url, "application/json").loadJSON();
+  return await comVaga(() => novaReq(url, "application/json").loadJSON());
 }
 
 async function requestText(url, ua, timeoutSeg) {
-  return await novaReq(url, "*/*", ua, timeoutSeg).loadString();
+  return await comVaga(() => novaReq(url, "*/*", ua, timeoutSeg).loadString());
 }
 
 // A AWS às vezes responde em UTF-16; decodifica os bytes na mão.
@@ -530,7 +564,7 @@ function bytesParaTexto(bytes) {
 }
 
 async function requestJSONQualquerCodificacao(url) {
-  const dados = await novaReq(url, "application/json").load();
+  const dados = await comVaga(() => novaReq(url, "application/json").load());
   return JSON.parse(bytesParaTexto(base64ParaBytes(dados.toBase64String())));
 }
 
@@ -622,7 +656,7 @@ async function lerHeroku(service, r) {
   r.componentsTotal = r.components.length;
   r.componentsAfetados = r.components.filter(c => c.level >= 2).length;
   r.level = Math.max(0, ...r.components.map(c => c.level));
-  r.description = r.level === 1 ? "Todos os sistemas operacionais" : r.componentsAfetados + " sistema(s) com problema";
+  r.description = r.level === 1 ? "Tudo funcionando" : r.componentsAfetados + (r.componentsAfetados === 1 ? " sistema" : " sistemas") + " com problema";
   r.incidents = (data.incidents || []).slice(0, CONFIG.maxIncidents).map(i => ({
     name: i.title || "Incidente Heroku", status: traduzir(i.state || i.status || ""), impact: "",
     updated: i.updated_at || i.created_at || null,
@@ -705,7 +739,7 @@ async function lerAzure(service, r) {
     (i.ts === null || i.ts >= limite));
 
   r.level = !ativos.length ? 1 : ativos.some(i => /\boutage\b|interrup/i.test(i.title)) ? 3 : 2;
-  r.description = ativos.length ? ativos.length + " aviso(s) ativo(s) no Azure" : "Nenhum problema publicado no status do Azure";
+  r.description = ativos.length ? ativos.length + (ativos.length > 1 ? " avisos ativos" : " aviso ativo") + " no Azure" : "Nenhum problema publicado no status do Azure";
   r.incidents = ativos.slice(0, CONFIG.maxIncidents).map(i => ({
     name: i.title, status: r.level === 3 ? "Interrupção" : "Em andamento", impact: "",
     updated: i.ts ? new Date(i.ts).toISOString() : null,
@@ -869,7 +903,7 @@ async function lerM365(service, r) {
   }));
   const incidentes = issues.filter(i => i.classification === "incident").length;
   r.description = service.m365 === "teams"
-    ? (r.level === 1 ? "Teams operando normalmente no seu tenant" : ptM365(alvo[0].status)) + (issues.length ? " · " + issues.length + " aviso(s)/incidente(s)" : "")
+    ? (r.level === 1 ? "Teams operando normalmente no seu tenant" : ptM365(alvo[0].status)) + (issues.length ? " · " + issues.length + (issues.length > 1 ? " avisos" : " aviso") : "")
     : r.componentsAfetados ? r.componentsAfetados + " de " + r.componentsTotal + " serviços com problema" : "Todos os " + r.componentsTotal + " serviços operacionais";
   if (incidentes && r.level === 1) r.level = 2;
 }
@@ -928,6 +962,7 @@ async function configurarM365() {
 // ------------------------------------------------------------
 
 let MODO_SERVIDOR = false; // true no GitHub (servidor/rodar.js): confirma quedas e insiste mais
+let MODO_LEVE = false;     // widget e atualização leve: uma tentativa só; a dúvida é conferida no fim
 let ATIVOS = null;         // tempos e falhas de cada site, por aparelho (ativos.json)
 
 function statsAtivo(nome) {
@@ -964,9 +999,9 @@ async function checarSite(url, timeoutSeg) {
   req.method = "HEAD";
   req.timeoutInterval = timeoutSeg;
   req.headers = { "User-Agent": UA_NAVEGADOR, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "pt-BR,pt;q=0.9" };
-  const t0 = Date.now();
+  let t0 = Date.now();
   try {
-    await req.load();
+    await comVaga(() => { t0 = Date.now(); return req.load(); });
     const ms = Date.now() - t0;
     const codigo = (req.response && req.response.statusCode) || 0;
     // 5xx = o site está com problema; desafio anti-robô da Cloudflare não conta
@@ -989,7 +1024,7 @@ function limiteLento(st) {
 }
 
 function limiteAtivoSeg() {
-  return Math.min(TIMEOUT, MODO_SERVIDOR ? 12 : 10);
+  return MODO_SERVIDOR ? 12 : MODO_LEVE ? 8 : Math.min(TIMEOUT, 10);
 }
 
 async function medirAtivo(service, st) {
@@ -997,7 +1032,7 @@ async function medirAtivo(service, st) {
   let res = await checarSite(service.url, limite);
   // tenta de novo: no servidor, até 2 vezes (menos para site que nunca respondeu de lá);
   // no iPhone, 1 vez e só se a falha foi rápida, para não somar outro tempo de espera
-  const extras = MODO_SERVIDOR ? (st.oks ? 2 : 0) : 1;
+  const extras = MODO_SERVIDOR ? (st.oks ? 2 : 0) : MODO_LEVE ? 0 : 1;
   for (let n = 0; !res.ok && n < extras && (MODO_SERVIDOR || !res.esgotou); n++) {
     await pausa(MODO_SERVIDOR ? 3000 * (n + 1) : 1500);
     res = await checarSite(service.url, limite);
@@ -1114,11 +1149,11 @@ async function reconferirAtivos(lista) {
 }
 
 // ---------- linha do tempo do servidor do GitHub (ramo "estado") ----------
-function urlHistoricoServidor() {
+function urlDoServidor(arquivo) {
   if (!CONFIG.repositorio) return null;
   const DIST = globalThis.MONITOR_CARREGADOR;
   const repo = DIST && DIST.origem ? String(DIST.origem).split("@")[0] : CONFIG.repositorio;
-  return "https://raw.githubusercontent.com/" + repo + "/" + CONFIG.ramoEstado + "/monitor-servicos/historico.json";
+  return "https://raw.githubusercontent.com/" + repo + "/" + CONFIG.ramoEstado + "/monitor-servicos/" + arquivo;
 }
 
 function soNiveis(o) {
@@ -1128,23 +1163,46 @@ function soNiveis(o) {
 }
 
 async function leiturasDoServidor(timeoutSeg, idadeMaxMin) {
-  const url = urlHistoricoServidor();
+  const url = urlDoServidor("historico.json");
   if (!url) return [];
   const hoje = chaveDia();
   const salvo = lerJSON("historico-servidor.json", null);
   const valeSalvo = salvo && salvo.dia === hoje;
   if (valeSalvo && Date.now() - salvo.t < idadeMaxMin * 60000) return salvo.leituras || [];
   try {
-    const h = await novaReq(url, "application/json", UA_APP, timeoutSeg).loadJSON();
+    const h = await comVaga(() => novaReq(url, "application/json", UA_APP, timeoutSeg).loadJSON());
     // nível 0 (sem leitura lá) não informa nada: fica de fora
     const leituras = (h && Array.isArray(h[hoje]) ? h[hoje] : [])
       .filter(l => l && typeof l.t === "number")
-      .map(l => ({ t: l.t, a: soNiveis(l.a), s: soNiveis(l.s) }));
+      .map(l => Object.assign({ t: l.t, a: soNiveis(l.a), s: soNiveis(l.s) }, l.n > 1 ? { n: l.n } : {}));
     salvarJSON("historico-servidor.json", { t: Date.now(), dia: hoje, leituras });
     return leituras;
   } catch (e) {
     return valeSalvo ? salvo.leituras || [] : [];
   }
+}
+
+// arquivo pequeno do servidor, com cópia no aparelho; baixa de novo só depois de idadeMaxMin
+async function arquivoDoServidor(arquivo, copia, idadeMaxMin, timeoutSeg) {
+  const salvo = lerJSON(copia, null);
+  if (salvo && Date.now() - (salvo.baixado || 0) < idadeMaxMin * 60000) return salvo.d;
+  const url = urlDoServidor(arquivo);
+  if (!url) return null;
+  try {
+    const d = await comVaga(() => novaReq(url, "application/json", UA_APP, timeoutSeg).loadJSON());
+    if (!d || typeof d !== "object" || Array.isArray(d)) throw new Error("resposta inesperada");
+    salvarJSON(copia, { baixado: Date.now(), d });
+    return d;
+  } catch (e) {
+    // ainda não existe ou sem rede: usa a cópia e só tenta de novo depois do intervalo
+    if (salvo) salvarJSON(copia, { baixado: Date.now(), d: salvo.d });
+    return salvo ? salvo.d : null;
+  }
+}
+
+function leiturasServidorSalvas() {
+  const salvo = lerJSON("historico-servidor.json", null);
+  return salvo && salvo.dia === chaveDia() ? salvo.leituras || [] : [];
 }
 
 function juntarLeituras(locais, doServidor) {
@@ -1155,38 +1213,30 @@ function juntarLeituras(locais, doServidor) {
 const LEITORES = { statuspage: lerStatuspage, slack: lerSlack, gcp: lerGoogleCloud, heroku: lerHeroku, aws: lerAWS,
   azure: lerAzure, azdevops: lerAzureDevOps, m365: lerM365, ativo: lerAtivo };
 
-async function fetchService(service, modoWidget, cache) {
+function servicoVazio(service) {
   const r = {
     name: service.name, category: service.category, group: service.group, domain: service.domain,
     page: service.page, type: service.type,
     level: 0, status: "SEM DADOS", description: "", components: [], componentsTotal: 0,
     componentsAfetados: 0, incidents: [], available: false, error: null
   };
-
   if (service.type === "ativo") Object.assign(r, { db: service.db || null, dbTexto: service.dbTexto || null, sub: service.sub || null });
-
   if (service.type === "link") {
     r.status = "SÓ PÁGINA";
     r.description = "Sem API pública de status. Toque para abrir a página oficial.";
-    return r;
-  }
-
-  if (service.type === "m365" && !m365Configurado()) {
+  } else if (service.type === "m365" && !m365Configurado()) {
     r.type = "link";
     r.configuravel = true;
     r.status = "CONFIGURAR";
     r.description = "A Microsoft não publica o status do " + (service.m365 === "teams" ? "Teams" : "Microsoft 365") +
       " sem login. Toque em \"Configurar acesso\" e informe um app do seu tenant (Microsoft Graph, permissão ServiceHealth.Read.All). Até lá, use a página oficial.";
-    return r;
   }
+  return r;
+}
 
-  if (modoWidget && service.heavy) {
-    const antigo = cache && (cache.servicos || []).find(s => s.name === service.name);
-    if (antigo) return Object.assign({}, antigo, { cache: true });
-    r.error = "Ainda sem leitura (abra o app uma vez).";
-    return r;
-  }
-
+async function fetchService(service) {
+  const r = servicoVazio(service);
+  if (r.type === "link") return r;
   try {
     await LEITORES[service.type](service, r);
     r.available = true;
@@ -1196,6 +1246,7 @@ async function fetchService(service, modoWidget, cache) {
     r.error = String((error && error.message) || error);
     r.description = "Não foi possível consultar a API.";
   }
+  r.em = Date.now();
   r.status = NIVEL_TEXTO[r.level];
   return r;
 }
@@ -1356,7 +1407,9 @@ function parseHistoricoWebmania(xml) {
   });
 }
 
-async function fetchWebmania() {
+// leve = { anterior, semAvisos }: o widget pula a lista de avisos (33 KB) quando ela é recente
+async function fetchWebmania(leve) {
+  const antes = (leve && leve.anterior) || null;
   const r = { ok: false, erro: null, grupos: [], codsNFe: [], incidentes: [], cobreDesde: null, lidoEm: new Date().toISOString(), pagina: SEFAZ.webmania.pagina };
   const tentar = async caminho => {
     let erro;
@@ -1365,7 +1418,8 @@ async function fetchWebmania() {
     }
     throw erro;
   };
-  const [comp, resumoWm, rss] = await Promise.allSettled([tentar("/v3/components.json"), tentar("/v3/summary.json"), requestText(SEFAZ.webmania.rss)]);
+  const [comp, resumoWm, rss] = await Promise.allSettled([tentar("/v3/components.json"), tentar("/v3/summary.json"),
+    leve && leve.semAvisos ? Promise.resolve("") : requestText(SEFAZ.webmania.rss)]);
 
   if (comp.status === "fulfilled" && comp.value && Array.isArray(comp.value.components)) {
     for (const g of comp.value.components) {
@@ -1388,6 +1442,17 @@ async function fetchWebmania() {
     lista.forEach(i => { porId[i.id] = i; });
     // o feed traz só os mais recentes: o histórico vale a partir do aviso mais antigo dele
     r.cobreDesde = lista.length < 20 ? 0 : Math.min(...lista.map(i => i.inicio));
+    r.avisosEm = Date.now();
+  } else if (antes && antes.incidentes) {
+    // sem a lista agora: parte da última e atualiza só o que está aberto (pelo resumo)
+    antes.incidentes.forEach(i => { porId[i.id] = Object.assign({}, i, { atualizacoes: (i.atualizacoes || []).slice() }); });
+    r.cobreDesde = antes.cobreDesde === undefined ? null : antes.cobreDesde;
+    r.avisosEm = antes.avisosEm || 0;
+  }
+  // o feed às vezes demora a marcar o fim: quem não está mais entre os abertos acabou
+  if (resumoWm.status === "fulfilled" && resumoWm.value && Array.isArray(resumoWm.value.activeIncidents)) {
+    const abertos = new Set(resumoWm.value.activeIncidents.map(a => a.id));
+    Object.values(porId).forEach(i => { if (!i.fim && !abertos.has(i.id) && Date.now() - i.inicio > 5 * 60000) i.fim = Date.now(); });
   }
   if (resumoWm.status === "fulfilled" && resumoWm.value) {
     const s = resumoWm.value;
@@ -1513,7 +1578,11 @@ function linhaTempoSefaz(sefaz, leituras, cod, agora, lacunaMin) {
     if (u && u.nivel === n && u.fim === a) u.fim = b;
     else segs.push({ ini: a, fim: b, nivel: n });
   }
-  return { inicio, fim: inicio + 86400000, agora, segs, leituras: (leituras || []).filter(l => l.t >= inicio).length, fonte: "webmania", avisos: avisos.length };
+  // sem leitura recente: não afirma nada depois da última
+  const ate = sefaz.desatualizado && sefaz.lidoEm ? Math.min(agora, Date.parse(sefaz.lidoEm) + lacunaMin * 60000) : agora;
+  const certos = segs.filter(x => x.ini < ate).map(x => (x.fim > ate ? Object.assign({}, x, { fim: ate }) : x));
+  if (ate < agora) certos.push({ ini: Math.max(inicio, ate), fim: agora, nivel: -1 });
+  return { inicio, fim: inicio + 86400000, agora, segs: certos, leituras: (leituras || []).filter(l => l.t >= inicio).length, fonte: "webmania", avisos: avisos.length };
 }
 
 function quedasSefaz(sefaz, leituras, cod, agora) {
@@ -1585,6 +1654,11 @@ function quedasDoDia(leituras, chave, campo, agora) {
 // HISTÓRICO E NOTIFICAÇÕES
 // ------------------------------------------------------------
 
+const mesmosNiveis = (x, y) => {
+  const kx = Object.keys(x || {}), ky = Object.keys(y || {});
+  return kx.length === ky.length && kx.every(k => x[k] === y[k]);
+};
+
 function registrarLeitura(dados) {
   const hist = lerJSON("historico.json", {});
   const hoje = chaveDia();
@@ -1594,32 +1668,69 @@ function registrarLeitura(dados) {
   const leituras = hist[hoje] || [];
   const leitura = { t: Date.now(), a: {}, s: {} };
   if (dados.sefaz.ok && !dados.sefaz.desatualizado) {
-    for (const a of dados.sefaz.autorizadores) leitura.a[a.codigo] = a.nivel;
+    for (const a of dados.sefaz.autorizadores) if (!a.velho) leitura.a[a.codigo] = a.nivel;
   }
   for (const s of dados.servicos) {
     if (s.type !== "link" && !s.cache) leitura.s[s.name] = s.level;
   }
 
-  const ultima = leituras[leituras.length - 1];
-  const mudou = !ultima || JSON.stringify(ultima.a) !== JSON.stringify(leitura.a) ||
-    JSON.stringify(ultima.s) !== JSON.stringify(leitura.s);
+  const n = leituras.length, ultima = leituras[n - 1], penultima = leituras[n - 2];
+  const igual = (x, y) => mesmosNiveis(x.a, y.a) && mesmosNiveis(x.s, y.s);
+  const mudou = !ultima || !igual(ultima, leitura);
   const passou = !ultima || leitura.t - ultima.t >= CONFIG.intervaloMinLeituraMin * 60000;
   const gravou = mudou || passou;
-  if (gravou) leituras.push(leitura);
-
-  hist[hoje] = leituras.slice(-500);
-  salvarJSON("historico.json", hist);
 
   // estado anterior para as notificações (última leitura com dados de cada coisa);
   // na primeira leitura do dia, compara com as leituras de ontem
   // (se a leitura nova não foi gravada, a última gravada já é igual a ela e entra na base)
-  const base = (ultima ? [] : (hist[ontem] || [])).concat(gravou ? leituras.slice(0, -1) : leituras);
+  const base = (ultima ? [] : (hist[ontem] || [])).concat(leituras);
   const anterior = { a: {}, s: {} };
   for (const l of base) {
     Object.assign(anterior.a, l.a);
     Object.assign(anterior.s, l.s);
   }
+
+  if (gravou) {
+    // nada mudou nas últimas leituras: estica a última em vez de guardar outra igual
+    // (o arquivo fica pequeno e o widget abre rápido); no máximo 20 min entre os pontos
+    if (penultima && !mudou && igual(penultima, ultima) && leitura.t - penultima.t < 20 * 60000) {
+      leitura.n = (ultima.n || 1) + 1;
+      leituras[n - 1] = leitura;
+    } else leituras.push(leitura);
+  }
+  hist[hoje] = leituras.slice(-500);
+  salvarJSON("historico.json", hist);
   return { leituras: hist[hoje], anterior: base.length ? anterior : null };
+}
+
+// ---------- tempos de resposta das últimas 26 h (gráfico de linha) ----------
+// tempos.json: { nome: [[minuto, ms], ...] }; ms 0 = fora do ar. "SEFAZ SC" vem do IntegraNotas.
+function registrarTempos(dados, ufs) {
+  const T = lerJSON("tempos.json", {});
+  const agora = Math.round(Date.now() / 60000), corte = agora - 26 * 60;
+  const por = (nome, ms) => {
+    const v = (T[nome] || []).filter(p => p[0] >= corte);
+    const n = v.length;
+    // leituras muito próximas (painel aberto) viram um ponto só a cada ~4 min
+    if (n >= 2 && agora - v[n - 2][0] < 4 && v[n - 1][1] && ms) v[n - 1] = [agora, ms];
+    else v.push([agora, ms]);
+    T[nome] = v.slice(-260);
+  };
+  for (const s of dados.servicos) {
+    if (s.type !== "ativo" || s.cache || !s.ativo || s.ativo.redeLocal) continue;
+    if (s.ativo.ms) por(s.name, Math.round(s.ativo.ms));
+    else if (s.level === 3) por(s.name, 0);
+  }
+  const ig = dados.sefaz && dados.sefaz.integra;
+  if (ig && ig.ok && !ig.velho) {
+    for (const uf of ufs || Object.keys(ig.estados)) {
+      const e = ig.estados[uf];
+      if (e && typeof e.tempo === "number") por("SEFAZ " + uf, Math.max(1, Math.round(e.tempo * 1000)));
+    }
+  }
+  for (const k of Object.keys(T)) if (!T[k].length || T[k][T[k].length - 1][0] < corte) delete T[k];
+  salvarJSON("tempos.json", T);
+  return T;
 }
 
 // ---------- preferências de alerta (aba "Alertas" do painel) ----------
@@ -2205,40 +2316,58 @@ const SEM_PROGRESSO = { add: () => ({}), fim: () => {}, acompanhar: (n, p) => p,
 // CARREGAMENTO
 // ------------------------------------------------------------
 
+// problemas primeiro; os que só têm página ficam no fim
+function ordenarServicos(lista) {
+  return lista.sort((a, b) => {
+    const pa = a.type === "link" ? -1 : a.level, pb = b.type === "link" ? -1 : b.level;
+    return pa !== pb ? pb - pa : a.name.localeCompare(b.name);
+  });
+}
+
+// leitura completa: painel aberto e servidor do GitHub
 async function carregarTudo(opcoes) {
-  const widget = !!(opcoes && opcoes.widget);
-  const comNoticias = !(opcoes && opcoes.semNoticias);
-  const P = (opcoes && opcoes.progresso) || SEM_PROGRESSO;
-  TIMEOUT = widget ? CONFIG.timeoutWidget : CONFIG.timeoutApp;
-  MODO_SERVIDOR = !!(opcoes && opcoes.servidor);
+  const o = opcoes || {};
+  const comNoticias = !o.semNoticias;
+  const P = o.progresso || SEM_PROGRESSO;
+  TIMEOUT = CONFIG.timeoutApp;
+  MODO_SERVIDOR = !!o.servidor;
+  MODO_LEVE = false;
   ATIVOS = null; // relê ativos.json a cada rodada
   promessaM365 = null; // nova leitura do Graph a cada atualização
+  abrirRede(MODO_SERVIDOR ? CONFIG.redeMaxServidor : CONFIG.redeMaxApp);
   const cache = lerJSON("cache.json", null);
 
+  // a SEFAZ entra primeiro na fila de downloads; depois os serviços, os sites e as notícias
+  const promSefaz = fetchSefaz(P);
   const normais = SERVICES.filter(s => s.type !== "ativo");
   const ativos = SERVICES.filter(s => s.type === "ativo");
-  const promNormais = Promise.all(normais.map(s => s.type === "link" ? fetchService(s, widget, cache)
-    : P.acompanhar(s.name, fetchService(s, widget, cache), v => v.available || !!v.cache || v.type === "link")));
+  const promNormais = Promise.all(normais.map(s => s.type === "link" ? fetchService(s)
+    : P.acompanhar(s.name, fetchService(s), v => v.available || v.type === "link")));
   // os sites do Brasil aparecem como um item só na barra de carregamento
   const promAtivos = ativos.length
-    ? P.acompanhar("Sites do Brasil (" + ativos.length + ")", Promise.all(ativos.map(s => fetchService(s, widget, cache))),
+    ? P.acompanhar("Sites do Brasil (" + ativos.length + ")", Promise.all(ativos.map(s => fetchService(s))),
       lista => lista.some(v => v.ativo && !v.ativo.erro))
     : Promise.resolve([]);
   const promServicos = Promise.all([promNormais, promAtivos])
     .then(([a, b]) => a.concat(b))
     .then(lista => P.acompanhar("Tradução dos incidentes", traduzirServicos(lista)));
   // linha do tempo do GitHub (no próprio servidor não precisa)
-  const promLinhaServidor = MODO_SERVIDOR || !CONFIG.repositorio ? Promise.resolve([])
-    : P.acompanhar("Linha do tempo do GitHub", leiturasDoServidor(widget ? 5 : 8, widget ? CONFIG.historicoServidorWidgetMin : CONFIG.historicoServidorMin), () => true);
+  const daqui = MODO_SERVIDOR || !CONFIG.repositorio;
+  const promLinhaServidor = daqui ? Promise.resolve([])
+    : P.acompanhar("Linha do tempo do GitHub", leiturasDoServidor(8, CONFIG.historicoServidorMin), () => true);
+  const promExtras = daqui ? Promise.resolve([])
+    : Promise.all([arquivoDoServidor("resumo.json", "resumo-servidor.json", CONFIG.historicoServidorMin, 8),
+      arquivoDoServidor("tempos.json", "tempos-servidor.json", CONFIG.historicoServidorMin, 8)]);
   const [servicos, sefaz, noticias, leiturasServidor] = await Promise.all([
     promServicos,
-    fetchSefaz(P),
+    promSefaz,
     comNoticias
       // os incidentes têm prioridade na tradução: os títulos das notícias vêm depois
       ? fetchAllNews(P).then(lista => CONFIG.traduzir && lista.some(n => n.lang === "en" && !n.titleOrig)
         ? P.acompanhar("Tradução das notícias", promServicos.catch(() => null).then(() => traduzirNoticias(lista))) : lista)
       : Promise.resolve((cache && cache.noticias) || []),
-    promLinhaServidor.catch(() => [])
+    promLinhaServidor.catch(() => []),
+    promExtras.catch(() => [])
   ]);
 
   // com a rede já quieta, confere de novo os sites do Brasil que pareceram lentos ou fora
@@ -2257,22 +2386,326 @@ async function carregarTudo(opcoes) {
     });
   }
 
-  servicos.sort((a, b) => {
-    const pa = a.type === "link" ? -1 : a.level, pb = b.type === "link" ? -1 : b.level;
-    return pa !== pb ? pb - pa : a.name.localeCompare(b.name);
-  });
+  // nada respondeu: é a internet daqui. Mostra o que está salvo em vez de zerar tudo
+  const respondeu = (sefaz.ok && !sefaz.desatualizado) ||
+    servicos.some(x => x.type !== "link" && x.level > 0 && !x.cache && !(x.ativo && x.ativo.erro));
+  if (!respondeu && !MODO_SERVIDOR) {
+    const salvo = dadosSalvos(7 * 24);
+    if (salvo) return { dados: Object.assign(salvo, { semRede: true }), anterior: null };
+  }
 
+  ordenarServicos(servicos);
   const dados = { appName: APP_NAME, version: VERSION, atualizado: new Date().toISOString(), servicos, sefaz, noticias };
   const reg = registrarLeitura(dados);
+  registrarTempos(dados, MODO_SERVIDOR ? null : [ufSalva()]);
   // a linha do tempo junta as leituras deste aparelho com as do servidor do GitHub
   dados.historico = juntarLeituras(reg.leituras, leiturasServidor);
   salvarJSON("cache.json", Object.assign({}, dados, { historico: undefined }));
+  salvarResumo(dados);
+  if (MODO_SERVIDOR) salvarResumoServidor(dados);
   return { dados, anterior: reg.anterior };
+}
+
+function ufSalva() {
+  const uf = lerJSON("config.json", {}).uf;
+  return SEFAZ.ufs.includes(uf) ? uf : CONFIG.ufPadrao;
+}
+
+function favoritos() {
+  const f = lerJSON("config.json", {}).favoritos;
+  return Array.isArray(f) ? f : CONFIG.favoritosPadrao;
+}
+
+// ------------------------------------------------------------
+// LEITURA LEVE (widget, app Atalhos e atualização automática do painel)
+// O iOS dá pouca memória e poucos segundos a um widget. Aqui cada serviço
+// é lido pela resposta mínima, poucos por vez e com prazo: o que não chegar
+// a tempo fica com o último valor salvo. As respostas grandes (AWS, Google
+// Cloud, Microsoft 365) vêm do painel ou do servidor do GitHub.
+// ------------------------------------------------------------
+
+const RESUMO = "widget.json";
+const SEFAZ_VAZIA = () => ({ ok: false, erro: "Sem dados da SEFAZ ainda.", autorizadores: [], colunas: [], mapa: mapaUFs([]), lidoEm: null });
+
+// só o que o widget usa: sem componentes, textos longos nem notícias
+function enxugarServico(s) {
+  const inc = (s.incidents || []).find(i => !i.maintenance) || (s.incidents || [])[0];
+  const r = {
+    name: s.name, category: s.category, group: s.group, domain: s.domain, page: s.page, type: s.type,
+    level: s.level, status: s.status, description: String(s.description || "").slice(0, 160),
+    em: s.em || 0, available: s.available !== false
+  };
+  if (s.level >= 2 && inc) r.incidents = [{ name: String(inc.name || "").slice(0, 120), status: inc.status || "", impact: String(inc.impact || "").slice(0, 80) }];
+  if (s.ativo) r.ativo = { ms: s.ativo.ms, em: s.ativo.em, tipico: s.ativo.tipico, erro: s.ativo.erro, falhas: s.ativo.falhas };
+  ["db", "dbTexto", "sub", "configuravel"].forEach(k => { if (s[k]) r[k] = s[k]; });
+  return r;
+}
+
+function enxugarSefaz(z) {
+  const wm = z.wm, corte = Date.now() - 36 * 3600000;
+  return {
+    ok: z.ok, erro: z.erro || null, desatualizado: !!z.desatualizado, portalOk: !!z.portalOk, verificacao: z.verificacao || null,
+    lidoEm: z.lidoEm, mapa: z.mapa, colunas: [], fontes: z.fontes || [],
+    autorizadores: (z.autorizadores || []).map(a => ({ codigo: a.codigo, nivel: a.nivel, aviso: a.aviso, velho: a.velho,
+      servicos: (a.servicos || []).map(v => ({ nome: v.nome, nivel: v.nivel })) })),
+    integra: z.integra ? { ok: z.integra.ok, estados: z.integra.estados, consultado: z.integra.consultado, velho: z.integra.velho } : null,
+    wm: wm ? { ok: wm.ok, codsNFe: wm.codsNFe, cobreDesde: wm.cobreDesde, avisosEm: wm.avisosEm || 0, pagina: wm.pagina,
+      incidentes: (wm.incidentes || []).filter(i => !i.fim || i.fim >= corte).slice(0, 12).map(i => Object.assign({}, i, {
+        atualizacoes: (i.atualizacoes || []).slice(0, 2).map(u => Object.assign({}, u, { msg: String(u.msg || "").slice(0, 200) })) })) } : null
+  };
+}
+
+function salvarResumo(dados) {
+  salvarJSON(RESUMO, { v: 1, versao: VERSION, atualizado: dados.atualizado, servicos: dados.servicos.map(enxugarServico), sefaz: enxugarSefaz(dados.sefaz) });
+}
+
+// publicado no ramo "estado": é o que o widget e o painel consultam do servidor
+function salvarResumoServidor(dados) {
+  const s = {}, a = {};
+  dados.servicos.forEach(x => { if (x.type !== "link" && x.level) s[x.name] = x.level === 1 ? [1] : [x.level, String(x.description || "").slice(0, 140)]; });
+  dados.sefaz.autorizadores.forEach(x => { if (x.nivel) a[x.codigo] = x.nivel; });
+  salvarJSON("resumo.json", { v: 1, versao: VERSION, t: Date.now(), s, a });
+}
+
+function lerResumoSalvo() {
+  const d = lerJSON(RESUMO, null) || lerJSON("cache.json", null); // na 1ª vez depois de atualizar, usa o cache do painel
+  if (!d || !Array.isArray(d.servicos)) return { atualizado: null, servicos: [], sefaz: SEFAZ_VAZIA(), noticias: [] };
+  const em = Date.parse(d.atualizado) || 0;
+  return { atualizado: d.atualizado, sefaz: d.sefaz || SEFAZ_VAZIA(), noticias: [],
+    servicos: d.servicos.map(x => x.em ? x : Object.assign({}, x, { em })) };
+}
+
+// status.json do Statuspage tem ~300 bytes; o summary.json da Cloudflare passa de 100 KB
+async function lerServicoLeve(service, velho, naTela) {
+  if (service.type !== "statuspage") {
+    const r = await fetchService(service);
+    return r.available || service.type === "ativo" ? r : null;
+  }
+  let d;
+  try {
+    d = await requestJSON(service.api.replace("summary.json", "status.json"));
+    if (!d || !d.status || d.status.indicator === undefined) throw new Error("Resposta sem status");
+  } catch (e) {
+    if (!naTela) return null;
+    const cheio = await fetchService(service);
+    return cheio.available ? cheio : null;
+  }
+  const nivel = getSeverity(d.status.indicator) || 1;
+  const agora = { em: Date.now(), available: true, error: null, cache: false };
+  if (velho && velho.level === nivel) return Object.assign({}, velho, agora);
+  // mudou com o painel aberto (ou a página não tem a lista curta): busca os detalhes no summary
+  if (naTela || (service.semAbertos && nivel >= 2)) {
+    const cheio = await fetchService(service);
+    if (naTela || cheio.available) return cheio;
+  }
+  const texto = String(d.status.description || "");
+  const r = Object.assign(servicoVazio(service), agora, {
+    level: nivel, status: NIVEL_TEXTO[nivel], description: FRASES_PT[texto.toLowerCase()] || texto });
+  if (nivel >= 2 && !service.semAbertos) {
+    try {
+      const inc = await requestJSON(service.api.replace("summary.json", "incidents/unresolved.json"));
+      r.incidents = normalizeIncidents(inc && inc.incidents).slice(0, 2);
+      await traduzirServicos([r]);
+    } catch (e) { /* o alerta sai sem o detalhe */ }
+  }
+  return r;
+}
+
+async function lerSefazLeve(velha) {
+  const antes = velha && velha.wm;
+  const semAvisos = !!(antes && antes.incidentes && Date.now() - (antes.avisosEm || 0) < 30 * 60000);
+  const [wm, integra] = await Promise.all([fetchWebmania({ anterior: antes, semAvisos }), fetchIntegra()]);
+  const ig = integra.ok ? integra : velha && velha.integra && velha.integra.ok ? Object.assign({}, velha.integra, { velho: true }) : integra;
+  if (!wm.ok) return integra.ok && velha && velha.ok ? Object.assign({}, velha, { integra, desatualizado: true }) : null;
+  const res = {
+    ok: false, erro: null, verificacao: (velha && velha.verificacao) || null, colunas: (velha && velha.colunas) || [], fonte: SEFAZ.url,
+    lidoEm: new Date().toISOString(), wm, integra: ig,
+    autorizadores: ((velha && velha.autorizadores) || []).map(a => ({ codigo: a.codigo, nivel: a.nivel, servicos: a.servicos || [], velho: true }))
+  };
+  // o que a WebMania não cobre (contingências) segue com o valor antigo, marcado como tal
+  const nfe = wm.grupos.find(g => g.doc === "NF-e");
+  const lidos = new Set(((nfe && nfe.itens) || []).filter(i => i.nivel).map(i => i.cod));
+  combinarSefaz(res);
+  res.autorizadores.forEach(a => { if (lidos.has(a.codigo)) delete a.velho; });
+  res.portalOk = !!(velha && velha.portalOk);
+  return res;
+}
+
+// esforco (só no widget): 2 = tudo; 1 = SEFAZ e páginas de status; 0 = só o resumo do servidor
+async function carregarLeve(opcoes) {
+  const o = opcoes || {};
+  const naTela = !!o.base;
+  const esforco = o.esforco === undefined ? 2 : o.esforco;
+  const base = o.base || lerResumoSalvo();
+  TIMEOUT = CONFIG.timeoutWidget;
+  MODO_SERVIDOR = false;
+  MODO_LEVE = true;
+  ATIVOS = null;
+  const rede = abrirRede(naTela ? CONFIG.redeMaxApp : esforco >= 2 ? CONFIG.redeMaxWidget : 3);
+  const velhos = {};
+  (base.servicos || []).forEach(x => { velhos[x.name] = x; });
+
+  let aberta = true, sefaz = null, doServidor = null;
+  const novos = {};
+  const tarefas = [];
+  const fazer = (prom, usar) => tarefas.push(prom.then(v => { if (aberta && v) usar(v); }).catch(() => null));
+
+  if (esforco >= 1) fazer(lerSefazLeve(base.sefaz), v => { sefaz = v; });
+  if (CONFIG.repositorio) fazer(arquivoDoServidor("resumo.json", "resumo-servidor.json", CONFIG.resumoServidorMin, 5), v => { doServidor = v; });
+  if (naTela && CONFIG.repositorio) fazer(leiturasDoServidor(6, CONFIG.historicoServidorMin), () => {});
+
+  const favs = favoritos();
+  const idade = x => velhos[x.name] ? velhos[x.name].em || 0 : 0;
+  const urgencia = x => (velhos[x.name] && velhos[x.name].level >= 2 ? 2 : 0) + (favs.includes(x.name) ? 1 : 0);
+  const paginas = SERVICES.filter(x => ["statuspage", "slack", "heroku"].includes(x.type));
+  // problemas e favoritos primeiro, depois quem está há mais tempo sem leitura
+  const sites = SERVICES.filter(x => x.type === "ativo").sort((x, y) => urgencia(y) - urgencia(x) || idade(x) - idade(y));
+  const microsoft = SERVICES.filter(x => ["azure", "azdevops"].includes(x.type) && Date.now() - idade(x) > 15 * 60000);
+  const lista = esforco >= 2 ? paginas.concat(sites, microsoft) : esforco === 1 ? paginas : [];
+  lista.forEach(x => fazer(lerServicoLeve(x, velhos[x.name], naTela), v => { novos[x.name] = v; }));
+
+  // com tudo lido, confere de novo os sites que pareceram lentos ou fora; o prazo vale para o conjunto
+  const trabalho = Promise.all(tarefas).then(() => {
+    const l = Object.values(novos);
+    return aberta && l.some(x => x.ativoPendente) ? reconferirAtivos(l).catch(() => null) : null;
+  });
+  const prazo = alarme((naTela ? 25 : CONFIG.prazoWidgetSeg) * 1000);
+  await Promise.race([trabalho, prazo.promessa]);
+  prazo.cancelar();
+  aberta = false;
+  fecharRede(rede);
+  abrirRede(CONFIG.redeMaxApp);
+
+  // nada respondeu: é a internet daqui. Nenhum site conta como falho.
+  const respondeu = !!sefaz || Object.values(novos).some(x => x.level > 0 && !(x.ativo && x.ativo.erro));
+  if (!respondeu) Object.keys(novos).forEach(k => { delete novos[k]; });
+  for (const k of Object.keys(novos)) if (novos[k].ativo && novos[k].ativo.redeLocal && !novos[k].level) delete novos[k];
+
+  const servicos = SERVICES.map(x => {
+    const n = novos[x.name], v = velhos[x.name];
+    // sem tempo de conferir a dúvida: fica o valor anterior, sem registrar nada
+    if (n && !n.ativoPendente) return Object.assign({}, n);
+    const srv = doServidor && doServidor.s && doServidor.s[x.name];
+    const vEm = v ? v.em || 0 : 0;
+    if (srv && (!v || (x.type !== "ativo" && v.type !== "link" && doServidor.t > vEm + 5 * 60000))) {
+      if (v && v.level === srv[0]) return Object.assign({}, v, { em: doServidor.t, cache: true, doServidor: true });
+      return Object.assign(servicoVazio(x), { level: srv[0], status: NIVEL_TEXTO[srv[0]], description: srv[1] || "Normal na leitura do servidor",
+        em: doServidor.t, available: true, cache: true, doServidor: true });
+    }
+    // valor velho demais não vale como "normal" (as respostas grandes só vêm do painel ou do servidor)
+    const horas = ["aws", "gcp", "m365"].includes(x.type) ? 24 : 3;
+    if (v && (!respondeu || v.type === "link" || Date.now() - vEm < horas * 3600000)) return Object.assign({}, v, { cache: true });
+    if (v) return Object.assign(servicoVazio(x), { description: "Sem leitura recente", cache: true });
+    const vazio = servicoVazio(x);
+    if (vazio.type !== "link") vazio.error = "Ainda sem leitura (abra o painel uma vez).";
+    return Object.assign(vazio, { cache: true });
+  });
+  ordenarServicos(servicos);
+
+  const lidos = servicos.filter(x => !x.cache && x.type !== "link").length;
+  const leu = respondeu;
+  const maisNovo = !leu && doServidor && doServidor.t > (Date.parse(base.atualizado) || 0);
+  if (ATIVOS && leu) salvarJSON("ativos.json", ATIVOS);
+  const dados = {
+    appName: APP_NAME, version: VERSION,
+    atualizado: leu ? new Date().toISOString() : maisNovo ? new Date(doServidor.t).toISOString() : base.atualizado || null,
+    servicos, sefaz: sefaz || Object.assign({}, base.sefaz || SEFAZ_VAZIA(), leu || !base.sefaz ? {} : { desatualizado: true }), noticias: base.noticias || [],
+    leve: true, lidos, semRede: !leu && esforco > 0
+  };
+  if (!sefaz && dados.sefaz.autorizadores) dados.sefaz.autorizadores = dados.sefaz.autorizadores.map(a =>
+    Object.assign({}, a, { velho: true }, maisNovo && doServidor.a && doServidor.a[a.codigo] ? { nivel: doServidor.a[a.codigo] } : {}));
+  let anterior = null, locais;
+  if (leu) {
+    const reg = registrarLeitura(dados);
+    anterior = reg.anterior;
+    locais = reg.leituras;
+    registrarTempos(dados, [ufSalva()]);
+    salvarResumo(dados);
+  } else locais = (lerJSON("historico.json", {})[chaveDia()]) || [];
+  dados.historico = juntarLeituras(locais, leiturasServidorSalvas());
+  return { dados, anterior };
+}
+
+function alarme(ms) {
+  let id = null, t = null;
+  const promessa = new Promise(r => {
+    if (typeof setTimeout === "function") id = setTimeout(r, ms);
+    else if (typeof Timer !== "undefined" && Timer.schedule) t = Timer.schedule(ms, false, r);
+  });
+  return { promessa, cancelar: () => { if (id !== null) clearTimeout(id); if (t) t.invalidate(); } };
+}
+
+// o que está salvo no aparelho, para o painel abrir na hora enquanto lê tudo de novo
+function dadosSalvos(maxHoras) {
+  const c = lerJSON("cache.json", null), d = lerJSON(RESUMO, null);
+  if (!c || !Array.isArray(c.servicos) || !c.sefaz) return null;
+  const emC = Date.parse(c.atualizado) || 0, emD = (d && Date.parse(d.atualizado)) || 0;
+  if (Date.now() - Math.max(emC, emD) > maxHoras * 3600000) return null;
+  const dados = Object.assign({}, c, { noticias: c.noticias || [] });
+  if (d && emD > emC && Array.isArray(d.servicos)) {
+    // o widget leu depois do painel: níveis dele, detalhes do cache
+    const novo = {};
+    d.servicos.forEach(x => { novo[x.name] = x; });
+    dados.servicos = c.servicos.map(x => {
+      const n = novo[x.name];
+      if (!n || (n.em || 0) <= (x.em || emC)) return x;
+      return n.level === x.level ? Object.assign({}, x, { em: n.em, ativo: n.ativo || x.ativo, description: n.ativo ? n.description : x.description })
+        : Object.assign({ components: [], componentsTotal: 0, componentsAfetados: 0, incidents: [] }, n);
+    });
+    if (d.sefaz && d.sefaz.ok) {
+      const wmC = c.sefaz.wm, wmD = d.sefaz.wm;
+      const ids = new Set(((wmD && wmD.incidentes) || []).map(i => i.id));
+      dados.sefaz = Object.assign({}, c.sefaz, d.sefaz, { colunas: c.sefaz.colunas,
+        wm: wmD ? Object.assign({}, wmC || {}, wmD, { incidentes: wmD.incidentes.concat(((wmC && wmC.incidentes) || []).filter(i => !ids.has(i.id))) }) : wmC });
+    }
+    dados.atualizado = d.atualizado;
+  }
+  ordenarServicos(dados.servicos);
+  dados.historico = juntarLeituras((lerJSON("historico.json", {})[chaveDia()]) || [], leiturasServidorSalvas());
+  dados.salvo = true;
+  return dados;
 }
 
 // ------------------------------------------------------------
 // RESUMO (widget e notificações)
 // ------------------------------------------------------------
+
+// grupos mostrados como ícones no widget e no Resumo do painel
+const GRUPOS = [
+  { id: "nuvem", nome: "Nuvem", icone: "cloud.fill", grupo: "Cloud", aba: "servicos" },
+  { id: "dev", nome: "Dev", icone: "chevron.left.forwardslash.chevron.right", grupo: "Desenvolvedor", aba: "servicos" },
+  { id: "conversa", nome: "Conversa", icone: "bubble.left.and.bubble.right.fill", grupo: "Comunicação", aba: "servicos" },
+  { id: "microsoft", nome: "Microsoft", icone: "square.grid.2x2.fill", grupo: "Microsoft", aba: "servicos" },
+  { id: "bancos", nome: "Bancos", icone: "building.columns.fill", categoria: "Bancos e pagamentos", aba: "brasil" },
+  { id: "havan", nome: "Havan", icone: "bag.fill", categoria: "Havan", aba: "brasil" },
+  { id: "operadoras", nome: "Telefonia", icone: "antenna.radiowaves.left.and.right", categoria: "Operadoras", aba: "brasil" },
+  { id: "redes", nome: "Redes", icone: "message.fill", categoria: "Redes e mensagens", aba: "brasil" },
+  { id: "streaming", nome: "Streaming", icone: "play.rectangle.fill", categoria: "Streaming e jogos", aba: "brasil" },
+  { id: "compras", nome: "Compras", icone: "cart.fill", categoria: "Compras e delivery", aba: "brasil" },
+  { id: "governo", nome: "Governo", icone: "building.2.fill", categoria: "Governo", aba: "brasil" },
+  { id: "sefaz", nome: "SEFAZ", icone: "doc.text.fill", aba: "sefaz" }
+];
+
+function situacaoGrupos(servicos, sefaz) {
+  return GRUPOS.map(g => {
+    const itens = g.id === "sefaz" ? (sefaz.autorizadores || []).map(a => ({ n: a.codigo, l: a.nivel }))
+      : servicos.filter(s => s.type !== "link" && (g.grupo ? s.group === g.grupo : s.group === "Brasil" && s.category === g.categoria)).map(s => ({ n: s.name, l: s.level }));
+    const lidos = itens.filter(i => i.l > 0);
+    return { id: g.id, nome: g.nome, icone: g.icone, aba: g.aba, filtro: g.grupo || g.categoria || null,
+      total: itens.length, ok: itens.filter(i => i.l === 1).length, ruins: itens.filter(i => i.l >= 2).map(i => i.n),
+      nivel: lidos.length ? Math.max(...lidos.map(i => i.l)) : 0 };
+  }).filter(g => g.total);
+}
+
+// quedas do dia (fora do ar) de todos os serviços, da mais recente para a mais antiga
+function quedasDeHoje(servicos, historico, agora) {
+  const lista = [];
+  for (const s of servicos) {
+    if (s.type === "link") continue;
+    for (const q of quedasDoDia(historico, s.name, "s", agora)) if (q.nivel === 3) lista.push({ nome: s.name, br: s.group === "Brasil", ini: q.ini, fim: q.fim });
+  }
+  return lista.sort((a, b) => (b.fim || agora) - (a.fim || agora) || b.ini - a.ini);
+}
 
 function resumo(dados, uf) {
   const monit = dados.servicos.filter(s => s.type !== "link");
@@ -2287,6 +2720,7 @@ function resumo(dados, uf) {
   const quedas = quedasSefaz(dados.sefaz, dados.historico, info.autorizador, agora);
   const integra = dados.sefaz.integra && dados.sefaz.integra.ok ? dados.sefaz.integra.estados[uf] || null : null;
   const autRuins = dados.sefaz.autorizadores.filter(a => a.nivel >= 2);
+  const sefazNivel = aut ? aut.nivel : 0;
 
   let titulo, nivelGeral;
   if (cont[3]) { titulo = cont[3] + " fora do ar"; nivelGeral = 3; }
@@ -2294,9 +2728,23 @@ function resumo(dados, uf) {
   else if (cont[1]) { titulo = "Tudo normal"; nivelGeral = 1; }
   else { titulo = "Sem conexão"; nivelGeral = 0; }
 
+  // gravidade = cor do quadro. Aviso leve num ou noutro provedor (a Cloudflare quase sempre
+  // tem algum) não pinta tudo de amarelo: 3 fora · 2 atenção · 1 normal · 0 sem dados
+  const muitos = cont[2] >= 5;
+  const grav = cont[3] || sefazNivel === 3 ? 3 : sefazNivel === 2 || muitos ? 2 : cont[1] ? 1 : 0;
+  const manchete = sefazNivel === 3 ? "SEFAZ " + uf + " fora do ar"
+    : cont[3] === 1 ? problemas.find(p => p.level === 3).name + " fora do ar"
+    : cont[3] ? cont[3] + " serviços fora do ar"
+    : sefazNivel === 2 ? "SEFAZ " + uf + " instável"
+    : muitos ? cont[2] + " com instabilidade"
+    : cont[2] ? "Nada fora do ar"
+    : cont[1] ? "Tudo normal" : "Sem dados";
+  const avisos = cont[2] ? cont[2] + (cont[2] > 1 ? " avisos" : " aviso") : "";
+
   return {
-    monit, cont, problemas, titulo, nivelGeral, uf, info, aut, tl, quedas, autRuins, integra,
-    sefazNivel: aut ? aut.nivel : 0,
+    monit, cont, problemas, titulo, nivelGeral, grav, manchete, avisos, uf, info, aut, tl, quedas, autRuins, integra, sefazNivel,
+    grupos: situacaoGrupos(dados.servicos, dados.sefaz),
+    foraHoje: quedasDeHoje(dados.servicos, dados.historico, agora),
     sefazTexto: !dados.sefaz.ok ? "Sem dados" : !aut ? "Não listado" :
       aut.nivel === 1 ? "Normal" : aut.nivel === 2 ? "Instável" : aut.nivel === 3 ? "Fora do ar" : "Sem dados",
     servicosSefazOk: aut ? aut.servicos.filter(s => s.nivel === 1).length : 0,
@@ -2322,13 +2770,15 @@ function textoParaAtalho(dados, uf) {
 // WIDGET
 // ------------------------------------------------------------
 
+// fundo por gravidade (0 sem dados · 1 normal · 2 atenção · 3 fora) e cores sobre ele
+const FUNDO = [["#1A2030", "#3A455C"], ["#14235C", "#1C74A0"], ["#54230F", "#A4611B"], ["#430B1C", "#A32A3E"]];
 const WC = {
-  bg1: "#0A0F1C", bg2: "#141C30", texto: "#F1F4FA", mudo: "#8D98AD", fraco: "#5C667A",
-  verde: "#43C99A", amarelo: "#F5B95F", vermelho: "#F16B75", cinza: "#5C667A", azul: "#72ABFF",
-  card: "#FFFFFF"
+  texto: "#FFFFFF", ok: "#7BE8BE", aviso: "#FFCB6B", fora: "#FF8E98", nada: "#B9C2D4", sombra: "#000000"
 };
+const corNivel = n => (n === 3 ? WC.fora : n === 2 ? WC.aviso : n === 1 ? WC.ok : WC.nada);
 
-// tamanho real dos widgets conforme a tela do iPhone (pontos)
+// tamanho dos widgets conforme a tela do iPhone (pontos). Com os ícones grandes do iOS 18
+// eles crescem um pouco: por isso as larguras se ajeitam com espaços flexíveis.
 function tamanhoWidgets() {
   let lado = 390;
   try { const t = Device.screenSize(); lado = Math.min(t.width, t.height); } catch (e) {}
@@ -2341,9 +2791,11 @@ function tamanhoWidgets() {
 }
 const TW = tamanhoWidgets();
 
-function corNivel(n) {
-  return n === 3 ? WC.vermelho : n === 2 ? WC.amarelo : n === 1 ? WC.verde : WC.cinza;
-}
+// Brasil em quadradinhos: linha e coluna de cada estado (widget grande da SEFAZ e painel)
+const MAPA_BR = [
+  ["", "RR", "AP", "", "", ""], ["", "AM", "PA", "MA", "CE", "RN"], ["AC", "RO", "TO", "PI", "PE", "PB"], ["", "MT", "GO", "BA", "SE", "AL"],
+  ["", "MS", "DF", "MG", "ES", ""], ["", "PR", "SP", "RJ", "", ""], ["", "SC", "", "", "", ""], ["", "RS", "", "", "", ""]
+];
 
 function horaCurta(d) {
   const df = new DateFormatter();
@@ -2360,13 +2812,13 @@ function txt(pilha, texto, fonte, cor, opacidade) {
   return t;
 }
 
-function simbolo(pilha, nome, tamanho, cor) {
+function simbolo(pilha, nome, tamanho, cor, opacidade) {
   const s = SFSymbol.named(nome);
-  if (!s) return null;
-  s.applyFont(Font.boldSystemFont(tamanho));
+  if (!s || !s.image) return null;
+  s.applyFont(Font.semiboldSystemFont(tamanho));
   const img = pilha.addImage(s.image);
   img.imageSize = new Size(tamanho, tamanho);
-  img.tintColor = new Color(cor);
+  img.tintColor = new Color(cor, opacidade === undefined ? 1 : opacidade);
   return img;
 }
 
@@ -2378,112 +2830,169 @@ function ponto(pilha, cor, tam) {
   return p;
 }
 
-function imagemLinhaTempo(tl, largura, altura) {
+// linha horizontal que ocupa a largura toda
+function faixa(pilha) {
+  const l = pilha.addStack();
+  l.centerAlignContent();
+  return l;
+}
+
+function cartao(pilha, url) {
+  const c = pilha.addStack();
+  c.layoutVertically();
+  c.setPadding(10, 12, 10, 12);
+  c.cornerRadius = 16;
+  c.backgroundColor = new Color(WC.sombra, 0.2);
+  if (url) c.url = url;
+  return c;
+}
+
+function desenho(largura, altura) {
   const dc = new DrawContext();
   dc.size = new Size(largura, altura);
   dc.opaque = false;
   dc.respectScreenScale = true;
-  const total = tl.fim - tl.inicio;
-  const raio = altura / 2;
+  return dc;
+}
 
-  const trilho = new Path();
-  trilho.addRoundedRect(new Rect(0, 0, largura, altura), raio, raio);
-  dc.addPath(trilho);
-  dc.setFillColor(new Color("#FFFFFF", 0.09));
-  dc.fillPath();
+// arco no sentido do relógio, em voltas (0 = topo, 1 = volta inteira)
+function arco(dc, cx, cy, raio, de, ate, cor, espessura) {
+  const passos = Math.max(2, Math.ceil((ate - de) * 180));
+  const p = new Path();
+  for (let i = 0; i <= passos; i++) {
+    const ang = (de + (ate - de) * i / passos) * 2 * Math.PI - Math.PI / 2;
+    const pt = new Point(cx + raio * Math.cos(ang), cy + raio * Math.sin(ang));
+    if (i) p.addLine(pt); else p.move(pt);
+  }
+  dc.addPath(p);
+  dc.setStrokeColor(cor);
+  dc.setLineWidth(espessura);
+  dc.strokePath();
+}
 
-  const passado = new Path();
-  const xAgora = Math.max(altura, (tl.agora - tl.inicio) / total * largura);
-  passado.addRoundedRect(new Rect(0, 0, xAgora, altura), raio, raio);
-  dc.addPath(passado);
-  dc.setFillColor(new Color("#FFFFFF", 0.13));
-  dc.fillPath();
+// anel de saúde: partes = [[quantidade, cor, opacidade], ...]
+function imagemAnel(partes, lado, espessura) {
+  const dc = desenho(lado, lado);
+  const c = lado / 2, raio = (lado - espessura) / 2;
+  arco(dc, c, c, raio, 0, 1, new Color("#FFFFFF", 0.16), espessura);
+  const total = partes.reduce((x, p) => x + p[0], 0);
+  const cheias = partes.filter(p => p[0] > 0);
+  if (!total) return dc.getImage();
+  const folga = cheias.length > 1 ? 0.012 : 0;
+  // fatia mínima para uma queda entre dezenas de serviços ainda aparecer
+  const pesos = cheias.map(p => Math.max(p[0] / total, 0.045));
+  const soma = pesos.reduce((x, y) => x + y, 0);
+  let de = 0;
+  cheias.forEach((p, i) => {
+    const parte = pesos[i] / soma;
+    arco(dc, c, c, raio, de + folga / 2, de + parte - folga / 2, new Color(p[1], p[2] === undefined ? 1 : p[2]), espessura);
+    de += parte;
+  });
+  return dc.getImage();
+}
 
+function anel(pilha, partes, lado, espessura, numero, legenda) {
+  const a = pilha.addStack();
+  a.size = new Size(lado, lado);
+  a.backgroundImage = imagemAnel(partes, lado, espessura);
+  a.layoutVertically();
+  a.addSpacer();
+  const l1 = a.addStack();
+  l1.addSpacer();
+  const n = txt(l1, numero, Font.heavyRoundedSystemFont(Math.round(lado * 0.3)), WC.texto);
+  n.minimumScaleFactor = 0.5;
+  l1.addSpacer();
+  if (legenda) {
+    const l2 = a.addStack();
+    l2.addSpacer();
+    txt(l2, legenda, Font.boldSystemFont(Math.max(7, Math.round(lado * 0.088))), WC.texto, 0.75);
+    l2.addSpacer();
+  }
+  a.addSpacer();
+  return a;
+}
+
+const partesSaude = cont => [[cont[1], "#FFFFFF", 0.95], [cont[2], WC.aviso], [cont[3], "#FF5C6C"], [cont[0], "#FFFFFF", 0.3]];
+
+function imagemLinhaTempo(tl, largura, altura) {
+  const bola = altura + 6;
+  const dc = desenho(largura, bola);
+  const y = (bola - altura) / 2, util = largura - bola, x0 = bola / 2;
+  const pos = t => x0 + Math.max(0, Math.min(1, (t - tl.inicio) / (tl.fim - tl.inicio))) * util;
+  const barra = (x, w, cor) => {
+    const p = new Path();
+    const r = Math.min(altura / 2, w / 2);
+    p.addRoundedRect(new Rect(x, y, w, altura), r, r);
+    dc.addPath(p);
+    dc.setFillColor(cor);
+    dc.fillPath();
+  };
+  barra(x0 - altura / 2, util + altura, new Color("#FFFFFF", 0.16));
   for (const s of tl.segs) {
     if (s.nivel < 0) continue;
-    const x = (s.ini - tl.inicio) / total * largura;
-    const w = Math.max(2, (s.fim - s.ini) / total * largura);
-    const p = new Path();
-    p.addRoundedRect(new Rect(x, 0, w, altura), Math.min(raio, w / 2), Math.min(raio, w / 2));
-    dc.addPath(p);
-    dc.setFillColor(new Color(corNivel(s.nivel), s.nivel === 0 ? 0.6 : 1));
-    dc.fillPath();
+    const a = pos(s.ini), b = pos(s.fim);
+    barra(a - (s.ini === tl.inicio ? altura / 2 : 0), Math.max(s.nivel >= 2 ? 3 : 2, b - a + (s.ini === tl.inicio ? altura / 2 : 0)),
+      new Color(s.nivel === 1 ? "#FFFFFF" : corNivel(s.nivel), s.nivel === 1 ? 0.92 : s.nivel === 0 ? 0.4 : 1));
   }
-
-  dc.setFillColor(new Color("#FFFFFF", 0.95));
-  dc.fillRect(new Rect(Math.min(largura - 2, xAgora - 1), -1, 2, altura + 2));
+  const x = pos(tl.agora);
+  dc.setFillColor(new Color("#FFFFFF"));
+  dc.fillEllipse(new Rect(x - bola / 2, 0, bola, bola));
+  const ult = tl.segs[tl.segs.length - 1];
+  dc.setFillColor(new Color(ult && ult.nivel === 3 ? "#D63B4E" : ult && ult.nivel === 2 ? "#D98A1E" : "#27406E"));
+  dc.fillEllipse(new Rect(x - bola / 4, bola / 4, bola / 2, bola / 2));
   return dc.getImage();
 }
 
 function blocoLinhaTempo(pilha, tl, largura, altura, comHoras) {
-  const img = pilha.addImage(imagemLinhaTempo(tl, largura, altura));
-  img.imageSize = new Size(largura, altura);
-  if (comHoras) {
-    pilha.addSpacer(3);
-    const h = pilha.addStack();
-    h.size = new Size(largura, 0);
-    ["0h", "6h", "12h", "18h", "24h"].forEach((r, i, arr) => {
-      txt(h, r, Font.mediumSystemFont(8), WC.fraco);
-      if (i < arr.length - 1) h.addSpacer();
-    });
-  }
+  const l = faixa(pilha);
+  l.addSpacer();
+  const img = l.addImage(imagemLinhaTempo(tl, largura, altura));
+  img.imageSize = new Size(largura, altura + 6);
+  l.addSpacer();
+  if (!comHoras) return;
+  pilha.addSpacer(2);
+  const fora = faixa(pilha);
+  fora.addSpacer();
+  const h = fora.addStack();
+  h.size = new Size(largura, 0);
+  ["0h", "6h", "12h", "18h", "24h"].forEach((r, i) => {
+    if (i) h.addSpacer();
+    txt(h, r, Font.mediumSystemFont(9), WC.texto, 0.6);
+  });
+  fora.addSpacer();
 }
 
-function fundoWidget(w) {
+function fundoWidget(w, grav) {
   const g = new LinearGradient();
-  g.colors = [new Color(WC.bg1), new Color(WC.bg2)];
+  g.colors = FUNDO[grav].map(c => new Color(c));
   g.locations = [0, 1];
   g.startPoint = new Point(0, 0);
   g.endPoint = new Point(1, 1);
   w.backgroundGradient = g;
 }
 
-function cabecalho(w, rotulo, agora, nivel) {
-  const h = w.addStack();
-  h.centerAlignContent();
-  simbolo(h, nivel === 1 ? "checkmark.seal.fill" : nivel === 0 ? "wifi.slash" : "exclamationmark.triangle.fill", 11, corNivel(nivel));
-  h.addSpacer(4);
-  // no pequeno não cabe o nome: fica só a hora e a versão
-  if (rotulo) {
-    const r = txt(h, rotulo, Font.heavySystemFont(10), WC.mudo);
-    r.lineLimit = 1;
-    r.minimumScaleFactor = 0.7;
-    h.addSpacer();
-  }
-  // hora em que estes dados foram lidos + versão em uso, bem discreta
-  simbolo(h, "arrow.clockwise", 8, WC.fraco);
-  h.addSpacer(2);
-  txt(h, horaCurta(agora), Font.mediumMonospacedSystemFont(10), WC.fraco);
-  if (rotulo) h.addSpacer(4); else h.addSpacer();
-  txt(h, "v" + VERSION, Font.mediumMonospacedSystemFont(8), WC.fraco, 0.6);
-}
-
-function contadores(pilha, cont, tamanho) {
-  const c = pilha.addStack();
-  c.centerAlignContent();
-  [[1, cont[1]], [2, cont[2]], [3, cont[3]]].forEach(([n, v], i) => {
-    if (i) c.addSpacer(8);
-    ponto(c, corNivel(n), tamanho * 0.55);
-    c.addSpacer(3);
-    txt(c, v, Font.boldRoundedSystemFont(tamanho), v || n === 1 ? WC.texto : WC.fraco);
-  });
-  if (cont[0]) {
-    c.addSpacer(8);
-    ponto(c, WC.cinza, tamanho * 0.55);
-    c.addSpacer(3);
-    txt(c, cont[0], Font.boldRoundedSystemFont(tamanho), WC.fraco);
+// hora da leitura; em destaque quando os dados estão velhos ou o iPhone está sem internet
+function horaLeitura(pilha, dados, fonte, comVersao) {
+  const t = Date.parse(dados.atualizado);
+  const velho = !t || Date.now() - t > 40 * 60000 || dados.semRede;
+  simbolo(pilha, dados.semRede ? "wifi.slash" : "arrow.clockwise", fonte - 2, velho ? WC.aviso : WC.texto, velho ? 1 : 0.75);
+  pilha.addSpacer(3);
+  txt(pilha, t ? (velho && fonte > 11 ? "dados das " : "") + horaCurta(new Date(t)) : "sem leitura", Font.semiboldSystemFont(fonte), velho ? WC.aviso : WC.texto, velho ? 1 : 0.85);
+  if (comVersao) {
+    pilha.addSpacer(5);
+    txt(pilha, "v" + VERSION, Font.mediumSystemFont(9), WC.texto, 0.5);
   }
 }
 
-function linhaSefaz(pilha, r, fonte) {
-  const l = pilha.addStack();
-  l.centerAlignContent();
-  txt(l, "SEFAZ " + r.uf, Font.heavySystemFont(fonte), WC.texto);
-  l.addSpacer(5);
-  ponto(l, corNivel(r.sefazNivel), fonte * 0.6);
-  l.addSpacer(3);
-  txt(l, r.sefazTexto, Font.semiboldSystemFont(fonte), corNivel(r.sefazNivel));
-  l.addSpacer();
+function etiqueta(pilha, texto, cor, fonte) {
+  const p = pilha.addStack();
+  p.centerAlignContent();
+  p.setPadding(4, 9, 4, 10);
+  p.cornerRadius = 12;
+  p.backgroundColor = new Color("#FFFFFF", 0.15);
+  ponto(p, cor, 7);
+  p.addSpacer(5);
+  txt(p, texto, Font.boldSystemFont(fonte || 12), WC.texto);
 }
 
 function textoQuedas(r) {
@@ -2492,237 +3001,331 @@ function textoQuedas(r) {
   return r.quedas.length + (r.quedas.length > 1 ? " quedas hoje" : " queda hoje") + (emCurso ? " · agora" : "");
 }
 
+function textoForaHoje(r, max) {
+  if (!r.foraHoje.length) return "Nenhum serviço caiu hoje";
+  const l = r.foraHoje.slice(0, max).map(q => q.nome + " " + hhmm(q.ini) + "–" + (q.fim ? hhmm(q.fim) : "agora"));
+  return (r.foraHoje.length === 1 ? "1 queda hoje: " : r.foraHoje.length + " quedas hoje: ") + l.join(" · ") + (r.foraHoje.length > max ? "…" : "");
+}
+
+// "desde 14:10", quando hoje já houve leitura normal antes; senão, só o tipo do problema
+function textoProblema(p, historico) {
+  const curto = p.level === 3 ? "fora do ar" : p.type === "ativo" ? (p.ativo && p.ativo.ms ? segundosTexto(p.ativo.ms) : "lento") : "parcial";
+  const q = quedasDoDia(historico, p.name, "s", Date.now()).pop();
+  const antes = q && !q.fim && (historico || []).some(l => l.t < q.ini && l.s && l.s[p.name] === 1);
+  return antes ? (p.level === 3 ? "fora" : curto) + " · " + hhmm(q.ini) : curto;
+}
+
+const abrirServico = p => urlScript({ aba: p.group === "Brasil" ? "brasil" : "servicos", servico: p.name });
+
+function linhaProblema(pilha, p, historico, fonte) {
+  const l = faixa(pilha);
+  l.url = abrirServico(p);
+  ponto(l, corNivel(p.level), 7);
+  l.addSpacer(6);
+  txt(l, p.name, Font.semiboldSystemFont(fonte), WC.texto);
+  l.addSpacer();
+  txt(l, textoProblema(p, historico), Font.mediumSystemFont(fonte - 2), WC.texto, 0.75);
+}
+
+function azulejo(pilha, g, largura, altura) {
+  const t = pilha.addStack();
+  t.layoutVertically();
+  t.size = new Size(largura, altura);
+  t.cornerRadius = 11;
+  t.backgroundColor = g.nivel === 3 ? new Color("#E5364B", 0.95) : g.nivel === 2 ? new Color(WC.aviso, 0.3) : new Color("#FFFFFF", g.nivel ? 0.12 : 0.05);
+  t.url = urlScript({ aba: g.aba, filtro: g.filtro });
+  t.addSpacer();
+  const l1 = t.addStack();
+  l1.addSpacer();
+  simbolo(l1, g.icone, Math.round(altura * 0.36), g.nivel === 2 ? WC.aviso : WC.texto, g.nivel ? 1 : 0.45);
+  l1.addSpacer();
+  t.addSpacer(3);
+  const l2 = t.addStack();
+  l2.setPadding(0, 2, 0, 2);
+  l2.addSpacer();
+  txt(l2, g.nome, Font.semiboldSystemFont(9), g.nivel === 2 ? WC.aviso : WC.texto, g.nivel ? 0.92 : 0.45);
+  l2.addSpacer();
+  t.addSpacer();
+}
+
+function linhaSefaz(pilha, r, fonte, direita) {
+  const l = faixa(pilha);
+  txt(l, "SEFAZ " + r.uf, Font.heavySystemFont(fonte), WC.texto);
+  l.addSpacer(6);
+  ponto(l, corNivel(r.sefazNivel), Math.round(fonte * 0.55));
+  l.addSpacer(4);
+  txt(l, r.sefazTexto, Font.boldSystemFont(fonte), corNivel(r.sefazNivel));
+  l.addSpacer();
+  if (direita) txt(l, direita, Font.mediumSystemFont(10), r.quedas.length ? WC.aviso : WC.texto, r.quedas.length ? 1 : 0.75);
+}
+
+const respostaUF = r => (r.integra && r.integra.tempo !== null ? "resposta " + (r.integra.tempo < 1 ? "< 1" : r.integra.tempo) + " s" : "");
+const saudeSefaz = r => [[r.servicosSefazOk, "#FFFFFF", 0.95],
+  [r.aut ? r.aut.servicos.filter(s => s.nivel === 2).length : 0, WC.aviso], [r.aut ? r.aut.servicos.filter(s => s.nivel === 3).length : 0, "#FF5C6C"]];
+
 function widgetPequeno(w, dados, r, foco) {
-  const agora = new Date(Date.parse(dados.atualizado) || Date.now());
+  const topo = faixa(w);
   if (foco === "sefaz") {
-    cabecalho(w, null, agora, r.sefazNivel);
-    w.addSpacer(8);
-    txt(w, r.uf, Font.blackRoundedSystemFont(30), WC.texto);
-    txt(w, r.sefazTexto, Font.boldRoundedSystemFont(15), corNivel(r.sefazNivel));
-    txt(w, r.info.autorizador + (r.servicosSefazTotal ? " · " + r.servicosSefazOk + "/" + r.servicosSefazTotal + " ok" : ""),
-      Font.mediumSystemFont(10), WC.mudo);
+    txt(topo, "SEFAZ", Font.heavySystemFont(11), WC.texto, 0.85);
+    topo.addSpacer();
+    horaLeitura(topo, dados, 11);
     w.addSpacer();
-    blocoLinhaTempo(w, r.tl, TW.p - 28, 7, false);
-    w.addSpacer(5);
-    txt(w, textoQuedas(r), Font.semiboldSystemFont(10), r.quedas.length ? WC.amarelo : WC.mudo);
+    txt(w, r.uf, Font.blackRoundedSystemFont(40), WC.texto);
+    const s = faixa(w);
+    ponto(s, corNivel(r.sefazNivel), 9);
+    s.addSpacer(5);
+    txt(s, r.sefazTexto, Font.boldRoundedSystemFont(17), WC.texto);
+    w.addSpacer(2);
+    txt(w, [r.info.autorizador, respostaUF(r)].filter(Boolean).join(" · "), Font.mediumSystemFont(10), WC.texto, 0.75);
+    w.addSpacer();
+    blocoLinhaTempo(w, r.tl, TW.p - 30, 7, false);
+    w.addSpacer(3);
+    txt(w, textoQuedas(r), Font.semiboldSystemFont(10), r.quedas.length ? WC.aviso : WC.texto, r.quedas.length ? 1 : 0.8);
     return;
   }
-
-  cabecalho(w, null, agora, r.nivelGeral);
-  w.addSpacer(6);
-  txt(w, r.titulo, Font.heavyRoundedSystemFont(19), corNivel(r.nivelGeral));
-  w.addSpacer(2);
-  txt(w, r.problemas.length ? r.problemas.map(p => p.name).join(", ") : r.monit.length + " serviços monitorados",
-    Font.mediumSystemFont(10), WC.mudo);
-  w.addSpacer(6);
-  contadores(w, r.cont, 12);
+  txt(topo, "Monitor", Font.heavySystemFont(11), WC.texto, 0.85);
+  topo.addSpacer();
+  horaLeitura(topo, dados, 11);
   w.addSpacer();
-  linhaSefaz(w, r, 11);
-  w.addSpacer(5);
-  blocoLinhaTempo(w, r.tl, TW.p - 28, 6, false);
+  const meio = faixa(w);
+  meio.addSpacer();
+  anel(meio, partesSaude(r.cont), Math.round(TW.p * 0.47), 9, r.cont[1], "DE " + r.monit.length + " OK");
+  meio.addSpacer();
+  w.addSpacer();
+  const l1 = faixa(w);
+  l1.addSpacer();
+  txt(l1, r.manchete, Font.heavyRoundedSystemFont(14), WC.texto);
+  l1.addSpacer();
+  w.addSpacer(2);
+  const l2 = faixa(w);
+  l2.addSpacer();
+  ponto(l2, corNivel(r.sefazNivel), 6);
+  l2.addSpacer(4);
+  txt(l2, "SEFAZ " + r.uf + " " + r.sefazTexto.toLowerCase(), Font.semiboldSystemFont(10), WC.texto, 0.85);
+  l2.addSpacer();
 }
 
 function widgetMedio(w, dados, r, foco) {
-  const agora = new Date(Date.parse(dados.atualizado) || Date.now());
-  const interno = TW.m - 32;
-  const largDir = Math.round(interno * 0.52);
-  const largEsq = interno - largDir - 10;
-  cabecalho(w, foco === "sefaz" ? "SEFAZ · NF-e" : "MONITOR DE SERVIÇOS", agora, Math.max(r.nivelGeral, r.sefazNivel));
-  w.addSpacer(8);
+  const lado = Math.round(TW.p * 0.6);
+  const largDir = TW.m - 32 - lado - 14;
   const linha = w.addStack();
-  linha.topAlignContent();
+  linha.centerAlignContent();
 
-  // coluna esquerda
   const esq = linha.addStack();
   esq.layoutVertically();
-  esq.size = new Size(largEsq, 0);
-  if (foco === "sefaz") {
-    txt(esq, r.uf + " · " + (SEFAZ.nomes[r.uf] || ""), Font.heavyRoundedSystemFont(14), WC.texto);
-    txt(esq, r.sefazTexto, Font.heavyRoundedSystemFont(20), corNivel(r.sefazNivel));
-    esq.addSpacer(4);
-    txt(esq, "Autorizador: " + r.info.autorizador, Font.mediumSystemFont(10), WC.mudo);
-    txt(esq, "Contingência: " + r.info.contingencia, Font.mediumSystemFont(10), WC.mudo);
-    if (r.integra && r.integra.tempo !== null) {
-      const lenta = /lenta|parada|contingencia/.test(r.integra.situacao);
-      txt(esq, "Resposta: " + r.integra.tempo + " s" + (lenta ? " · " + r.integra.situacao : ""), Font.mediumSystemFont(10), lenta ? WC.amarelo : WC.mudo);
-    }
-    esq.addSpacer(4);
-    txt(esq, textoQuedas(r), Font.semiboldSystemFont(10), r.quedas.length ? WC.amarelo : WC.verde);
-  } else {
-    txt(esq, r.titulo, Font.heavyRoundedSystemFont(20), corNivel(r.nivelGeral));
-    esq.addSpacer(5);
-    contadores(esq, r.cont, 12);
-    esq.addSpacer(7);
-    const lista = r.problemas.length ? r.problemas.slice(0, 3) : [];
-    if (!lista.length) txt(esq, "Todos os " + r.monit.length + " serviços ok", Font.mediumSystemFont(10), WC.mudo);
-    lista.forEach(p => {
-      const l = esq.addStack();
-      l.centerAlignContent();
-      ponto(l, corNivel(p.level), 6);
-      l.addSpacer(4);
-      txt(l, p.name, Font.semiboldSystemFont(11), WC.texto);
-      esq.addSpacer(2);
-    });
-  }
+  esq.size = new Size(lado, 0);
+  esq.addSpacer();
+  if (foco === "sefaz") anel(esq, saudeSefaz(r), lado, 10, r.uf, r.servicosSefazTotal ? r.servicosSefazOk + "/" + r.servicosSefazTotal + " SERV." : r.info.autorizador);
+  else anel(esq, partesSaude(r.cont), lado, 11, r.cont[1], "DE " + r.monit.length + " OK");
+  esq.addSpacer(7);
+  const hr = esq.addStack();
+  hr.size = new Size(lado, 0);
+  hr.centerAlignContent();
+  hr.addSpacer();
+  horaLeitura(hr, dados, 11, true);
+  hr.addSpacer();
+  esq.addSpacer();
+  linha.addSpacer(14);
 
-  linha.addSpacer();
-
-  // cartão da SEFAZ
   const dir = linha.addStack();
   dir.layoutVertically();
-  dir.size = new Size(largDir, 0);
-  dir.setPadding(8, 10, 8, 10);
-  dir.cornerRadius = 14;
-  dir.backgroundColor = new Color(WC.card, 0.06);
+  dir.addSpacer();
   if (foco === "sefaz") {
-    txt(dir, "SERVIÇOS " + r.info.autorizador, Font.heavySystemFont(9), WC.mudo);
-    dir.addSpacer(4);
-    const todos = r.aut ? r.aut.servicos.filter(s => s.nivel > 0) : [];
-    // problemas primeiro, depois os demais
-    const servs = todos.slice().sort((a, b) => b.nivel - a.nivel).slice(0, 5);
-    if (!servs.length) txt(dir, "Sem dados do portal", Font.mediumSystemFont(10), WC.mudo);
-    servs.forEach(s => {
-      const l = dir.addStack();
-      l.centerAlignContent();
-      ponto(l, corNivel(s.nivel), 5);
-      l.addSpacer(4);
-      txt(l, s.nome, Font.mediumSystemFont(9), WC.texto, 0.85);
-      dir.addSpacer(1);
-    });
-    dir.addSpacer();
-    blocoLinhaTempo(dir, r.tl, largDir - 20, 6, false);
+    txt(dir, "SEFAZ " + (SEFAZ.nomes[r.uf] || r.uf), Font.semiboldSystemFont(12), WC.texto, 0.8);
+    txt(dir, r.sefazTexto === "Normal" ? "Tudo normal" : r.sefazTexto, Font.heavyRoundedSystemFont(23), WC.texto);
+    dir.addSpacer(3);
+    const kv = faixa(dir);
+    txt(kv, [r.info.autorizador, "contingência " + r.info.contingencia].join(" · "), Font.mediumSystemFont(11), WC.texto, 0.8);
+    kv.addSpacer();
+    if (respostaUF(r)) txt(dir, "Tempo de " + respostaUF(r), Font.mediumSystemFont(11), WC.texto, 0.8);
   } else {
-    linhaSefaz(dir, r, 12);
-    txt(dir, r.info.autorizador + " · " + textoQuedas(r), Font.mediumSystemFont(9), WC.mudo);
-    dir.addSpacer(6);
-    blocoLinhaTempo(dir, r.tl, largDir - 20, 7, true);
-    dir.addSpacer(5);
-    const outros = r.autRuins.filter(a => a.codigo !== r.info.autorizador).slice(0, 3);
-    txt(dir, outros.length ? "Também: " + outros.map(a => a.codigo + (a.nivel === 3 ? " ✕" : " ⚠")).join("  ") : "Demais autorizadores ok",
-      Font.semiboldSystemFont(9), outros.length ? WC.amarelo : WC.fraco);
+    txt(dir, r.manchete, Font.heavyRoundedSystemFont(21), WC.texto);
+    dir.addSpacer(4);
+    if (!r.problemas.length) txt(dir, "Todos os " + r.monit.length + " serviços respondendo", Font.mediumSystemFont(11), WC.texto, 0.8);
+    r.problemas.slice(0, 2).forEach((p, i) => {
+      if (i) dir.addSpacer(2);
+      linhaProblema(dir, p, dados.historico, 12);
+    });
+    if (r.problemas.length > 2) { dir.addSpacer(2); txt(dir, "+" + (r.problemas.length - 2) + " com aviso", Font.mediumSystemFont(10), WC.texto, 0.7); }
   }
+  dir.addSpacer();
+  const c = dir.addStack();
+  c.layoutVertically();
+  c.setPadding(8, 10, 8, 10);
+  c.cornerRadius = 13;
+  c.backgroundColor = new Color(WC.sombra, 0.2);
+  c.url = urlScript({ aba: "sefaz", uf: r.uf });
+  if (foco === "sefaz") {
+    const outros = r.autRuins.filter(a => a.codigo !== r.info.autorizador).map(a => a.codigo);
+    const l = faixa(c);
+    txt(l, textoQuedas(r), Font.boldSystemFont(11), r.quedas.length ? WC.aviso : WC.texto);
+    l.addSpacer();
+    txt(l, outros.length ? "Também: " + outros.slice(0, 3).join(", ") : "Outros estados ok", Font.mediumSystemFont(10), outros.length ? WC.aviso : WC.texto, outros.length ? 1 : 0.75);
+  } else linhaSefaz(c, r, 12, r.quedas.length ? r.quedas.length + (r.quedas.length > 1 ? " quedas" : " queda") : r.info.autorizador);
+  c.addSpacer(5);
+  blocoLinhaTempo(c, r.tl, largDir - 22, 7, foco === "sefaz");
+  dir.addSpacer();
 }
 
-function widgetGrande(w, dados, r) {
-  const agora = new Date(Date.parse(dados.atualizado) || Date.now());
-  const interno = TW.m - 32; // o widget grande tem a mesma largura do médio
-  const largCol = Math.floor((interno - 8) / 2);
-  cabecalho(w, "MONITOR DE SERVIÇOS", agora, Math.max(r.nivelGeral, r.sefazNivel));
-  w.addSpacer(6);
-  const topo = w.addStack();
-  topo.centerAlignContent();
-  txt(topo, r.titulo, Font.heavyRoundedSystemFont(22), corNivel(r.nivelGeral));
+function topoGrande(w, dados, texto, grav) {
+  const topo = faixa(w);
+  etiqueta(topo, texto, corNivel(grav));
   topo.addSpacer();
-  contadores(topo, r.cont, 13);
-  w.addSpacer(8);
+  horaLeitura(topo, dados, 13, true);
+}
 
-  // grade de serviços (2 colunas)
-  const grade = w.addStack();
-  grade.topAlignContent();
-  const c1 = grade.addStack();
-  grade.addSpacer(8);
-  const c2 = grade.addStack();
-  [c1, c2].forEach(c => { c.layoutVertically(); c.size = new Size(largCol, 0); });
-  // até 16 linhas; se passar, a última vira "+N normais"
-  let lista = r.monit;
-  let resto = 0, restoSemDados = 0;
-  if (lista.length > 16) {
-    resto = lista.length - 15;
-    restoSemDados = lista.slice(15).filter(x => x.level === 0).length;
-    lista = lista.slice(0, 15);
-  }
-  const metade = Math.ceil((lista.length + (resto ? 1 : 0)) / 2);
-  lista.forEach((s, i) => {
-    const col = i < metade ? c1 : c2;
-    const l = col.addStack();
-    l.size = new Size(largCol, 0);
-    l.centerAlignContent();
-    ponto(l, corNivel(s.level), 6);
-    l.addSpacer(5);
-    const ruim = s.level >= 2;
-    txt(l, s.name, ruim ? Font.boldSystemFont(11) : Font.mediumSystemFont(11), ruim ? corNivel(s.level) : WC.texto, ruim ? 1 : 0.85);
-    l.addSpacer();
-    if (ruim || s.level === 0) txt(l, s.level === 3 ? "FORA" : s.level === 2 ? "ATENÇÃO" : "—", Font.heavySystemFont(8), corNivel(s.level));
-    col.addSpacer(3);
+function widgetGrande(w, dados, r, foco) {
+  const esc = n => Math.round(n * TW.g / 382);
+  const interno = TW.m - 32;
+  if (foco === "sefaz") return widgetGrandeSefaz(w, dados, r, esc, interno);
+
+  topoGrande(w, dados, "Monitor", r.grav);
+  w.addSpacer();
+
+  // anel + manchete + o que precisa de atenção
+  const l = w.addStack();
+  l.centerAlignContent();
+  anel(l, partesSaude(r.cont), esc(108), esc(12), r.cont[1], "DE " + r.monit.length + " OK");
+  l.addSpacer(16);
+  const col = l.addStack();
+  col.layoutVertically();
+  txt(col, r.manchete, Font.heavyRoundedSystemFont(esc(24)), WC.texto);
+  const resto = [r.cont[3] && r.cont[3] + " fora", r.avisos, r.cont[0] && r.cont[0] + " sem dados"].filter(Boolean).join(" · ");
+  txt(col, resto || "Todos os serviços respondendo", Font.mediumSystemFont(12), WC.texto, 0.75);
+  col.addSpacer(8);
+  const max = 3;
+  r.problemas.slice(0, r.problemas.length > max ? max - 1 : max).forEach((p, i) => {
+    if (i) col.addSpacer(4);
+    linhaProblema(col, p, dados.historico, 13);
   });
-  if (resto) {
-    const l = c2.addStack();
-    l.centerAlignContent();
-    ponto(l, restoSemDados ? WC.cinza : WC.verde, 6);
-    l.addSpacer(5);
-    txt(l, "+" + resto + (restoSemDados ? " (" + restoSemDados + " sem dados)" : " normais"), Font.mediumSystemFont(11), WC.mudo);
+  if (r.problemas.length > max) {
+    col.addSpacer(4);
+    txt(col, "+" + (r.problemas.length - max + 1) + ": " + r.problemas.slice(max - 1).map(p => p.name).join(", "), Font.mediumSystemFont(11), WC.texto, 0.75);
   }
-
-  w.addSpacer(8);
-  const div = w.addStack();
-  div.size = new Size(interno, 1);
-  div.backgroundColor = new Color("#FFFFFF", 0.08);
-  w.addSpacer(8);
-
-  // SEFAZ
-  const s1 = w.addStack();
-  s1.centerAlignContent();
-  txt(s1, "SEFAZ " + r.uf, Font.heavySystemFont(14), WC.texto);
-  s1.addSpacer(5);
-  ponto(s1, corNivel(r.sefazNivel), 8);
-  s1.addSpacer(3);
-  txt(s1, r.sefazTexto, Font.semiboldSystemFont(14), corNivel(r.sefazNivel));
-  s1.addSpacer();
-  txt(s1, r.info.autorizador + " · " + textoQuedas(r), Font.mediumSystemFont(10), r.quedas.length ? WC.amarelo : WC.mudo);
-  w.addSpacer(6);
-  blocoLinhaTempo(w, r.tl, interno, 8, true);
-  w.addSpacer(8);
-
-  const auts = dados.sefaz.autorizadores.slice(0, 16);
-  if (!auts.length) {
-    txt(w, dados.sefaz.erro ? "Portal da NF-e indisponível agora" : "Sem dados da SEFAZ", Font.mediumSystemFont(10), WC.mudo);
+  if (!r.problemas.length) {
+    const s = faixa(col);
+    simbolo(s, "checkmark.seal.fill", 15, WC.ok);
+    s.addSpacer(6);
+    txt(s, "Nada a reportar", Font.semiboldSystemFont(13), WC.texto);
+    s.addSpacer();
   }
-  const porFila = 8;
-  const largChip = Math.floor((interno - (porFila - 1) * 4) / porFila);
-  for (let i = 0; i < auts.length; i += porFila) {
+  w.addSpacer();
+
+  // SEFAZ do estado
+  const c = cartao(w, urlScript({ aba: "sefaz", uf: r.uf }));
+  linhaSefaz(c, r, 14, textoQuedas(r));
+  c.addSpacer(6);
+  blocoLinhaTempo(c, r.tl, interno - 26, 8, true);
+  c.addSpacer(4);
+  const l3 = faixa(c);
+  const outros = r.autRuins.filter(a => a.codigo !== r.info.autorizador).map(a => a.codigo);
+  txt(l3, [r.info.autorizador, respostaUF(r)].filter(Boolean).join(" · "), Font.mediumSystemFont(10), WC.texto, 0.75);
+  l3.addSpacer();
+  txt(l3, outros.length ? "Também com problema: " + outros.slice(0, 4).join(", ") : "Outros estados ok", Font.mediumSystemFont(10), outros.length ? WC.aviso : WC.texto, outros.length ? 1 : 0.75);
+  w.addSpacer();
+
+  // todos os grupos num olhar; cada um abre a sua lista
+  const porFila = 6, larg = Math.floor((interno - (porFila - 1) * 5) / porFila);
+  for (let i = 0; i < r.grupos.length; i += porFila) {
+    if (i) w.addSpacer(5);
     const fila = w.addStack();
-    auts.slice(i, i + porFila).forEach((a, j) => {
-      if (j) fila.addSpacer(4);
-      const chip = fila.addStack();
-      chip.size = new Size(largChip, 18);
-      chip.cornerRadius = 6;
-      chip.centerAlignContent();
-      chip.backgroundColor = new Color(corNivel(a.nivel), a.codigo === r.info.autorizador ? 0.45 : 0.18);
-      const t = txt(chip, a.codigo.replace("SVC-", "C-"), Font.boldSystemFont(9), a.nivel === 1 ? WC.texto : corNivel(a.nivel));
-      t.minimumScaleFactor = 0.5;
+    r.grupos.slice(i, i + porFila).forEach((g, j) => {
+      if (j) fila.addSpacer();
+      azulejo(fila, g, larg, esc(41));
     });
-    w.addSpacer(4);
   }
+  w.addSpacer();
+  const pe = faixa(w);
+  txt(pe, textoForaHoje(r, 2), Font.mediumSystemFont(11), r.foraHoje.length ? WC.aviso : WC.texto, r.foraHoje.length ? 1 : 0.75);
+  pe.addSpacer();
+}
+
+// widget grande com o parâmetro "SC sefaz": mapa dos estados
+function widgetGrandeSefaz(w, dados, r, esc, interno) {
+  topoGrande(w, dados, "SEFAZ · NF-e", Math.max(r.sefazNivel, r.autRuins.length ? 2 : 0));
+  w.addSpacer();
+  const l = faixa(w);
+  txt(l, r.uf, Font.blackRoundedSystemFont(esc(38)), WC.texto);
+  l.addSpacer(12);
+  const t = l.addStack();
+  t.layoutVertically();
+  txt(t, r.sefazTexto === "Normal" ? "Funcionando normal" : r.sefazTexto, Font.heavyRoundedSystemFont(18), WC.texto);
+  txt(t, [r.info.autorizador, respostaUF(r), "contingência " + r.info.contingencia].filter(Boolean).join(" · "), Font.mediumSystemFont(11), WC.texto, 0.8);
+  l.addSpacer();
+  w.addSpacer(6);
+  blocoLinhaTempo(w, r.tl, interno - 4, 8, true);
+  w.addSpacer();
+
+  const corpo = w.addStack();
+  corpo.topAlignContent();
+  const mapa = corpo.addStack();
+  mapa.layoutVertically();
+  const lc = Math.floor(interno * 0.62 / 6) - 3, ac = esc(24);
+  const nivelUF = uf => { const m = (dados.sefaz.mapa || {})[uf]; const a = m && dados.sefaz.autorizadores.find(x => x.codigo === m.autorizador); return a ? a.nivel : 0; };
+  MAPA_BR.forEach((fila, i) => {
+    if (i) mapa.addSpacer(3);
+    const f = mapa.addStack();
+    fila.forEach((uf, j) => {
+      if (j) f.addSpacer(3);
+      const q = f.addStack();
+      q.size = new Size(lc, ac);
+      if (!uf) return;
+      const n = nivelUF(uf), meu = uf === r.uf;
+      q.cornerRadius = 6;
+      q.centerAlignContent();
+      q.backgroundColor = meu && n < 2 ? new Color("#FFFFFF", 0.95) : n === 3 ? new Color("#E5364B") : n === 2 ? new Color(WC.aviso, 0.9) : new Color("#FFFFFF", n ? 0.16 : 0.06);
+      if (meu) { q.borderWidth = 2; q.borderColor = new Color("#FFFFFF"); }
+      q.url = urlScript({ aba: "sefaz", uf });
+      txt(q, uf, Font.boldSystemFont(10), meu && n < 2 || n === 2 ? "#14235C" : WC.texto, n || meu ? 1 : 0.5);
+    });
+  });
+  corpo.addSpacer(12);
+  const lado = corpo.addStack();
+  lado.layoutVertically();
+  txt(lado, "Hoje", Font.heavySystemFont(12), WC.texto);
+  lado.addSpacer(3);
+  const eventos = r.quedas.slice(-3).reverse();
+  if (!eventos.length) txt(lado, textoQuedas(r), Font.mediumSystemFont(11), WC.texto, 0.8);
+  eventos.forEach(q => txt(lado, hhmm(q.ini) + "–" + (q.fim ? hhmm(q.fim) : "agora"), Font.semiboldSystemFont(11), corNivel(q.nivel)));
+  lado.addSpacer(8);
+  txt(lado, "Com problema", Font.heavySystemFont(12), WC.texto);
+  lado.addSpacer(3);
+  if (!r.autRuins.length) txt(lado, "Nenhum estado", Font.mediumSystemFont(11), WC.texto, 0.8);
+  r.autRuins.slice(0, 5).forEach(a => {
+    const f = faixa(lado);
+    ponto(f, corNivel(a.nivel), 6);
+    f.addSpacer(5);
+    txt(f, a.codigo + (a.nivel === 3 ? " fora" : " instável"), Font.semiboldSystemFont(11), WC.texto);
+    f.addSpacer();
+  });
+  w.addSpacer();
 }
 
 function widgetTelaBloqueada(w, familia, r) {
   if (familia === "accessoryInline") {
-    txt(w, (r.nivelGeral === 1 ? "✓ " : "⚠ ") + r.titulo + " · SEFAZ " + r.uf + " " + r.sefazTexto.toLowerCase(), Font.mediumSystemFont(12));
+    txt(w, (r.grav >= 2 ? "⚠ " : "✓ ") + r.manchete + (r.sefazNivel >= 2 ? "" : " · SEFAZ " + r.uf + " " + r.sefazTexto.toLowerCase()), Font.mediumSystemFont(12));
     return;
   }
-  w.addAccessoryWidgetBackground = true;
+  const prob = r.cont[3] + (r.sefazNivel >= 2 ? 1 : 0);
   if (familia === "accessoryCircular") {
-    const prob = r.cont[2] + r.cont[3] + (r.sefazNivel >= 2 ? 1 : 0);
-    const v = w.addStack();
-    v.layoutVertically();
-    v.centerAlignContent();
-    const l1 = v.addStack(); l1.addSpacer();
-    if (prob) txt(l1, prob, Font.heavyRoundedSystemFont(20));
-    else simbolo(l1, "checkmark", 18, "#FFFFFF");
-    l1.addSpacer();
-    const l2 = v.addStack(); l2.addSpacer();
-    txt(l2, prob ? "alertas" : "ok", Font.semiboldSystemFont(9));
-    l2.addSpacer();
+    w.addAccessoryWidgetBackground = true;
+    w.setPadding(0, 0, 0, 0);
+    w.addSpacer();
+    const l = w.addStack();
+    l.addSpacer();
+    anel(l, [[r.cont[1], "#FFFFFF"], [r.cont[2] + r.cont[3] + r.cont[0], "#FFFFFF", 0.35]], 56, 6, prob || r.cont[1], prob ? "FORA" : "OK");
+    l.addSpacer();
+    w.addSpacer();
     return;
   }
   // accessoryRectangular
-  const t1 = w.addStack();
-  t1.centerAlignContent();
-  simbolo(t1, r.sefazNivel === 1 ? "doc.text.fill" : "exclamationmark.triangle.fill", 11, "#FFFFFF");
-  t1.addSpacer(3);
-  txt(t1, "SEFAZ " + r.uf + " · " + r.sefazTexto, Font.boldSystemFont(13));
-  txt(w, "Serviços: " + r.cont[1] + " ok" + (r.cont[2] + r.cont[3] ? " · " + (r.cont[2] + r.cont[3]) + " alerta" + (r.cont[2] + r.cont[3] > 1 ? "s" : "") : ""), Font.mediumSystemFont(11));
-  txt(w, textoQuedas(r) + " · " + horaCurta(new Date()), Font.mediumSystemFont(10), "#FFFFFF", 0.7);
+  const t1 = faixa(w);
+  simbolo(t1, r.grav >= 2 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill", 12, "#FFFFFF");
+  t1.addSpacer(4);
+  txt(t1, r.manchete, Font.boldSystemFont(14));
+  t1.addSpacer();
+  txt(w, "SEFAZ " + r.uf + " " + r.sefazTexto.toLowerCase() + (r.quedas.length ? " · " + r.quedas.length + (r.quedas.length > 1 ? " quedas" : " queda") : ""), Font.mediumSystemFont(11));
+  txt(w, r.cont[1] + " de " + r.monit.length + " ok" + (r.avisos ? " · " + r.avisos : ""), Font.mediumSystemFont(11), "#FFFFFF", 0.75);
 }
 
 function criarWidget(dados, uf, familia, foco) {
@@ -2736,11 +3339,88 @@ function criarWidget(dados, uf, familia, foco) {
     return w;
   }
 
-  fundoWidget(w);
-  if (familia === "small") { w.setPadding(14, 14, 14, 14); widgetPequeno(w, dados, r, foco); }
-  else if (familia === "large" || familia === "extraLarge") { w.setPadding(16, 16, 14, 16); widgetGrande(w, dados, r); }
-  else { w.setPadding(14, 16, 14, 16); widgetMedio(w, dados, r, foco); }
+  fundoWidget(w, foco === "sefaz" ? (r.sefazNivel === 1 && r.autRuins.length >= 5 ? 2 : r.sefazNivel) : r.grav);
+  if (familia === "small") { w.setPadding(14, 14, 13, 14); widgetPequeno(w, dados, r, foco); }
+  else if (familia === "large" || familia === "extraLarge") { w.setPadding(15, 16, 14, 16); widgetGrande(w, dados, r, foco); }
+  else { w.setPadding(12, 16, 12, 16); widgetMedio(w, dados, r, foco); }
   return w;
+}
+
+// se algo falhar ao montar, o widget mostra o motivo em vez de ficar parado na última imagem
+function widgetErro(e) {
+  const w = new ListWidget();
+  fundoWidget(w, 0);
+  w.url = urlScript({ aba: "resumo" });
+  w.refreshAfterDate = new Date(Date.now() + CONFIG.intervaloWidgetMin * 60000);
+  txt(w, "Monitor", Font.heavySystemFont(14), WC.texto);
+  w.addSpacer(4);
+  const t = txt(w, "Não deu para montar o widget. Toque para abrir o painel.", Font.mediumSystemFont(12), WC.texto, 0.85);
+  t.lineLimit = 3;
+  w.addSpacer(4);
+  const d = txt(w, String((e && e.message) || e).slice(0, 120), Font.mediumSystemFont(9), WC.aviso);
+  d.lineLimit = 3;
+  return w;
+}
+
+// ---------- vida do widget ----------
+// Anota quando cada rodada começa e termina. Se o iOS derrubou a anterior no meio
+// (memória ou tempo), a próxima faz menos coisa; depois de 12 boas seguidas, volta a subir.
+const VIDA = "widget-vida.json";
+
+function vidaInicio(familia) {
+  const v = lerJSON(VIDA, {});
+  const a = v[familia] || { esforco: 2, derrubadas: 0, boas: 0 };
+  if (a.inicio && !a.fim && Date.now() - a.inicio > 45000) {
+    a.derrubadas = (a.derrubadas || 0) + 1;
+    a.ultimaQueda = a.inicio;
+    a.esforco = Math.max(0, a.esforco - 1);
+    a.boas = 0;
+  }
+  a.inicio = Date.now();
+  a.fim = null;
+  v[familia] = a;
+  salvarJSON(VIDA, v);
+  return a;
+}
+
+function vidaFim(familia, extra) {
+  const v = lerJSON(VIDA, {});
+  const a = Object.assign(v[familia] || { esforco: 2, derrubadas: 0, boas: 0 }, extra);
+  a.fim = Date.now();
+  a.ms = a.fim - (a.inicio || a.fim);
+  a.versao = VERSION;
+  a.boas = (a.boas || 0) + 1;
+  if (a.esforco < 2 && a.boas >= 12) { a.esforco++; a.boas = 0; }
+  v[familia] = a;
+  salvarJSON(VIDA, v);
+}
+
+async function rodarWidget(uf, foco) {
+  const familia = config.widgetFamily || "medium";
+  const vida = vidaInicio(familia);
+  let dados = null, erro = null;
+  try {
+    const salvo = lerJSON(RESUMO, null);
+    // outro widget acabou de ler tudo: só desenha
+    const fresco = salvo && Date.now() - Date.parse(salvo.atualizado) < 2 * 60000;
+    const { dados: d, anterior } = await carregarLeve({ esforco: fresco ? 0 : vida.esforco });
+    dados = d;
+    if (anterior) await notificarMudancas(anterior, dados);
+  } catch (e) {
+    console.error(e);
+    erro = e;
+  }
+  let w;
+  try {
+    if (!dados) dados = Object.assign(lerResumoSalvo(), { historico: (lerJSON("historico.json", {})[chaveDia()]) || [] });
+    w = criarWidget(dados, uf, familia, foco);
+  } catch (e) {
+    console.error(e);
+    erro = e;
+    w = widgetErro(e);
+  }
+  vidaFim(familia, { erro: erro ? String((erro && erro.message) || erro).slice(0, 160) : null, lidos: (dados && dados.lidos) || 0 });
+  Script.setWidget(w);
 }
 
 function lerParametro(texto) {
@@ -2769,22 +3449,75 @@ button,input{font-family:inherit;color:inherit}
 button{cursor:pointer}
 .top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 2px 14px}
 .ver{display:inline-block;vertical-align:middle;margin-left:6px;padding:2px 7px;border-radius:99px;font-size:11px;font-weight:700;letter-spacing:.3px;color:var(--faint);background:rgba(255,255,255,.07);font-family:ui-monospace,Menlo,monospace}
-.brand{font-size:11px;letter-spacing:2.2px;color:var(--blue);font-weight:800;text-transform:uppercase}
 h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .round{width:42px;height:42px;border-radius:50%;border:1px solid var(--line2);background:rgba(255,255,255,.04);display:grid;place-items:center;flex-shrink:0}
 .round svg{width:19px;height:19px;stroke:var(--blue)}
 .round.spin svg{animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
-.hero{position:relative;border-radius:26px;padding:20px;overflow:hidden;border:1px solid var(--line2);background:linear-gradient(140deg,#14203a,#0f1526)}
-.hero::after{content:"";position:absolute;inset:auto -40px -60px auto;width:200px;height:200px;border-radius:50%;background:var(--hc,rgba(67,201,154,.25));filter:blur(50px)}
-.hero .row{display:flex;align-items:center;gap:14px;position:relative;z-index:1}
-.hero .ico{width:54px;height:54px;border-radius:18px;display:grid;place-items:center;font-size:26px;background:rgba(255,255,255,.07);flex-shrink:0}
-.hero .ttl{font-size:21px;font-weight:900;letter-spacing:-.4px;line-height:1.2}
-.hero .sub{color:var(--muted);font-size:12.5px;margin-top:5px;line-height:1.4}
-.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0 4px}
-.stat{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:12px 8px;text-align:center}
-.stat b{display:block;font-size:24px;font-weight:900;letter-spacing:-.5px}
-.stat span{color:var(--muted);font-size:9.5px;font-weight:800;text-transform:uppercase;letter-spacing:.4px}
+.vivo{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px;font-weight:700;margin-top:3px}
+.vivo i{width:8px;height:8px;border-radius:50%;background:var(--green);box-shadow:0 0 0 0 rgba(67,201,154,.5);animation:pulso 2.4s infinite}
+.vivo.lendo i{background:var(--yellow);animation:none}
+.vivo.off{color:var(--yellow)}
+.vivo.off i{background:var(--red);animation:none}
+@keyframes pulso{70%{box-shadow:0 0 0 7px rgba(67,201,154,0)}100%{box-shadow:0 0 0 0 rgba(67,201,154,0)}}
+@media (prefers-reduced-motion:reduce){.vivo i{animation:none}}
+.hero{border-radius:28px;padding:18px;color:#fff;background:linear-gradient(135deg,#14235C,#1C74A0);box-shadow:0 18px 44px -22px rgba(28,116,160,.9)}
+.hero.g0{background:linear-gradient(135deg,#1A2030,#3A455C);box-shadow:none}
+.hero.g2{background:linear-gradient(135deg,#54230F,#A4611B);box-shadow:0 18px 44px -22px rgba(164,97,27,.9)}
+.hero.g3{background:linear-gradient(135deg,#430B1C,#A32A3E);box-shadow:0 18px 44px -22px rgba(163,42,62,.95)}
+.hero .row{display:flex;align-items:center;gap:16px}
+.anel{position:relative;width:116px;height:116px;flex-shrink:0}
+.anel svg{display:block;width:100%;height:100%}
+.anel div{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.anel b{font-size:36px;font-weight:900;letter-spacing:-1px;line-height:1}
+.anel span{font-size:10px;font-weight:800;opacity:.78;margin-top:4px;letter-spacing:.3px}
+.hero .ttl{font-size:24px;font-weight:900;letter-spacing:-.5px;line-height:1.15}
+.hero .sub{color:rgba(255,255,255,.8);font-size:13px;margin-top:6px;line-height:1.4}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);margin-top:16px;background:rgba(0,0,0,.2);border-radius:18px;padding:11px 4px}
+.stat{text-align:center;border:0;background:none;color:#fff;padding:0;font:inherit}
+.stat b{display:block;font-size:20px;font-weight:900;letter-spacing:-.3px}
+.stat span{display:inline-flex;align-items:center;gap:5px;color:rgba(255,255,255,.8);font-size:11px;font-weight:700;margin-top:2px}
+.stat i{width:7px;height:7px;border-radius:50%}
+.grupos{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.grupo{border:1px solid var(--line);background:var(--card);border-radius:18px;padding:13px 4px 11px;display:flex;flex-direction:column;align-items:center;gap:7px;color:var(--text);font-size:12px;font-weight:750;min-width:0}
+.grupo svg{width:23px;height:23px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.grupo small{color:var(--muted);font-size:11px;font-weight:700;font-variant-numeric:tabular-nums}
+.grupo.n2{border-color:rgba(245,185,95,.5);background:rgba(245,185,95,.12);color:var(--yellow)}
+.grupo.n2 small{color:var(--yellow)}
+.grupo.n3{border-color:transparent;background:#C93347;color:#fff}
+.grupo.n3 small{color:#fff}
+.grupo.n0{color:var(--faint)}
+.grupo:active,.fav:active{opacity:.7}
+.fav{display:flex;align-items:center;gap:11px;padding:11px 0;border-bottom:1px solid rgba(255,255,255,.05);cursor:pointer}
+.fav:last-child{border-bottom:0}
+.fav .nm{font-weight:850;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fav .cat{font-size:11.5px}
+.spk{flex-shrink:0;display:block}
+.medida{display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0;min-width:66px}
+.ponto{width:9px;height:9px;border-radius:50%;flex-shrink:0;display:inline-block}
+.estrela{border:0;background:none;padding:8px;margin:-8px;color:var(--faint);font-size:21px;line-height:1}
+.estrela.on{color:var(--yellow)}
+.gf{margin-top:2px}
+.gf-topo{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;min-height:42px;margin-bottom:6px}
+.gf-topo b{font-size:22px;font-weight:900;letter-spacing:-.4px;display:block;font-variant-numeric:tabular-nums}
+.gf-topo small{color:var(--muted);font-size:11.5px;font-weight:650}
+.gf-topo .dir{text-align:right}
+.gf svg{display:block;width:100%;touch-action:pan-y;-webkit-user-select:none;user-select:none}
+.gf text{fill:var(--muted);font-size:10px;font-weight:650;font-family:inherit}
+.gf-leg{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:11px;font-weight:650;margin-top:6px}
+.gf-leg span{display:inline-flex;align-items:center;gap:6px}
+.gf-leg i{width:14px;height:3px;border-radius:2px}
+.gf details{margin-top:8px;font-size:12px;color:var(--muted)}
+.gf summary{cursor:pointer;font-weight:750;color:var(--blue);padding:4px 0}
+.gf table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin-top:4px}
+.gf td{padding:6px 0;border-bottom:1px solid rgba(255,255,255,.05)}
+.gf td:last-child{text-align:right;color:var(--text);font-weight:750}
+.mapa{display:grid;grid-template-columns:repeat(6,1fr);gap:5px;position:relative}
+.mapa .uf{padding:8px 0 7px;border-radius:12px}
+.mapa .vaga{visibility:hidden}
+.mapa .nota{grid-column:3 / 7;grid-row:7 / 9;align-self:center;padding:0 2px 0 10px;font-size:12px;color:var(--muted);line-height:1.45}
+.mapa .nota b{color:var(--text);font-size:15px;font-weight:900;display:block}
+.saude .kv b.ruim{color:var(--yellow)}
 .h2{display:flex;align-items:baseline;justify-content:space-between;margin:24px 2px 12px}
 .h2 b{font-size:18px;font-weight:900;letter-spacing:-.3px}
 .h2 a,.h2 small{color:var(--blue);font-size:12px;font-weight:800;text-decoration:none}
@@ -2839,15 +3572,13 @@ h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .tl-ticks{display:flex;justify-content:space-between;color:var(--faint);font-size:9.5px;font-weight:700;margin-top:5px}
 .svc-head .tl{margin-top:8px}
 .svc-head .tl.mini .tl-bar{height:6px}
-.svc .ms{font-size:11.5px;font-weight:800;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
-.svc .ms.lento{color:var(--yellow)}
+.ms{font-size:11.5px;font-weight:800;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.ms.lento{color:var(--yellow)}
 .logo.sm{width:36px;height:36px;border-radius:11px;padding:7px}
+.br-top a{color:var(--blue);font-weight:800;text-decoration:none;white-space:nowrap}
 .br-top .t{font-weight:900;font-size:17px;margin-bottom:4px}
 .br-cont{display:flex;gap:16px;flex-wrap:wrap;margin:12px 0 8px;font-size:12px;color:var(--muted);font-weight:700}
 .br-cont b{font-size:20px;margin-right:4px;font-weight:900}
-.br-grid{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
-.br-grid span{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:750;padding:6px 9px;border-radius:10px;background:rgba(255,255,255,.05)}
-.br-grid i{width:7px;height:7px;border-radius:50%;flex-shrink:0}
 .kv{display:flex;justify-content:space-between;gap:12px;font-size:12.5px;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.05)}
 .kv span{color:var(--muted)}
 .kv b{font-weight:800;text-align:right}
@@ -2861,12 +3592,13 @@ h1{font-size:28px;margin:4px 0 0;font-weight:900;letter-spacing:-.8px}
 .queda b{font-size:13px;display:block}
 .queda small{color:var(--muted);font-size:11.5px}
 .okline{color:var(--green);font-size:12.5px;font-weight:700;padding:6px 0}
-.ufgrid{display:grid;grid-template-columns:repeat(6,1fr);gap:7px}
 .uf{border-radius:13px;border:1px solid var(--line);background:var(--card);padding:9px 0 8px;text-align:center;font-weight:900;font-size:13px;position:relative}
 .uf i{display:block;width:6px;height:6px;border-radius:50%;margin:5px auto 0}
-.uf.sel{border-color:var(--blue);background:#1A2B48;box-shadow:0 0 0 2px rgba(114,171,255,.25)}
-.uf.l2{background:rgba(245,185,95,.1)}
-.uf.l3{background:rgba(241,107,117,.12)}
+.uf.l2{background:rgba(245,185,95,.2);border-color:rgba(245,185,95,.5)}
+.uf.l3{background:#C93347;border-color:transparent}
+.uf.l3 i{background:#fff!important}
+.uf.sel{border-color:#fff;box-shadow:0 0 0 2px rgba(255,255,255,.35)}
+.uf.sel.l0,.uf.sel.l1{background:#22385A}
 .uf .star{position:absolute;top:2px;right:5px;font-size:8px;color:var(--yellow)}
 .ufbig{display:flex;align-items:center;gap:14px}
 .ufbig .code{width:62px;height:62px;border-radius:20px;display:grid;place-items:center;font-size:24px;font-weight:900;flex-shrink:0}
@@ -3007,6 +3739,22 @@ const ICONES = {
   noticias: '<svg viewBox="0 0 24 24"><path d="M4 5h13v14a2 2 0 0 0 2 2H6a2 2 0 0 1-2-2z"/><path d="M17 9h3v10a2 2 0 0 1-2 2"/><path d="M8 9h5M8 13h5M8 17h3"/></svg>'
 };
 
+// ícones dos grupos (Resumo do painel); no widget são os SF Symbols de GRUPOS
+const ICONES_GRUPO = {
+  nuvem: '<svg viewBox="0 0 24 24"><path d="M7 18.5a4.500 4.500 0 0 1-.4-8.980A6 6 0 0 1 18 11a3.800 3.800 0 0 1-.5 7.500z"/></svg>',
+  dev: '<svg viewBox="0 0 24 24"><path d="M7 7l-5 5 5 5M17 7l5 5-5 5M14 4.500l-4 15"/></svg>',
+  conversa: '<svg viewBox="0 0 24 24"><path d="M4 4h9a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H8l-4 3.500V13a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/><path d="M18 9h2a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2v3l-3.500-3H12a2 2 0 0 1-2-2"/></svg>',
+  microsoft: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.500"/><rect x="13" y="3" width="8" height="8" rx="1.500"/><rect x="3" y="13" width="8" height="8" rx="1.500"/><rect x="13" y="13" width="8" height="8" rx="1.500"/></svg>',
+  bancos: '<svg viewBox="0 0 24 24"><path d="M12 3l9 5H3zM5 11v6M9.700 11v6M14.300 11v6M19 11v6M3 20.500h18"/></svg>',
+  havan: '<svg viewBox="0 0 24 24"><path d="M5.500 8h13l1.200 12.500H4.300z"/><path d="M8.500 10.500V7a3.500 3.500 0 0 1 7 0v3.500"/></svg>',
+  operadoras: '<svg viewBox="0 0 24 24"><circle cx="12" cy="10" r="1.800"/><path d="M12 12v9M8 14a5.700 5.700 0 0 1 0-8M16 6a5.700 5.700 0 0 1 0 8M5 17A10 10 0 0 1 5 3M19 3a10 10 0 0 1 0 14"/></svg>',
+  redes: '<svg viewBox="0 0 24 24"><path d="M12 4c5 0 9 3.100 9 7.200s-4 7.200-9 7.200c-1 0-1.900-.1-2.800-.3L5 20.500l1-3.600c-1.900-1.300-3-3.300-3-5.700C3 7.100 7 4 12 4z"/></svg>',
+  streaming: '<svg viewBox="0 0 24 24"><rect x="2.500" y="4.500" width="19" height="15" rx="2.500"/><path d="M10 8.800v6.400l5.200-3.200z"/></svg>',
+  compras: '<svg viewBox="0 0 24 24"><path d="M2.500 4H5l2.600 11h11l2-8H6"/><circle cx="9" cy="19.500" r="1.400"/><circle cx="17.500" cy="19.500" r="1.400"/></svg>',
+  governo: '<svg viewBox="0 0 24 24"><path d="M4 21V4.500A1.500 1.500 0 0 1 5.500 3h6A1.500 1.500 0 0 1 13 4.500V21M13 10h5.500a1.500 1.500 0 0 1 1.500 1.500V21M2.500 21h19M7 7h3M7 11h3M7 15h3M16 14h1M16 17.500h1"/></svg>',
+  sefaz: '<svg viewBox="0 0 24 24"><path d="M6 2.500h8.500L19 7v14.500H6zM14 2.500V8h5M9.500 12.500h6M9.500 16.500h6"/></svg>'
+};
+
 function htmlCarregando() {
   return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -3055,24 +3803,46 @@ function materiasDaLista(noticias) {
   return saida;
 }
 
-function montarHTML(dados, estado) {
-  const json = s => JSON.stringify(s)
-    .replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026")
-    .replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+const jsonSeguro = v => JSON.stringify(v)
+  .replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026")
+  .replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 
+// como andam o widget e o servidor (cartão "Saúde do monitor" no Resumo)
+function saudeMonitor() {
   const DIST = globalThis.MONITOR_CARREGADOR || null;
+  const v = lerJSON(VIDA, {}), srv = lerJSON("resumo-servidor.json", null);
+  const nomes = { small: "pequeno", medium: "médio", large: "grande", extraLarge: "extragrande", accessoryCircular: "tela bloqueada (círculo)", accessoryRectangular: "tela bloqueada (retângulo)", accessoryInline: "tela bloqueada (linha)" };
+  return {
+    widgets: Object.keys(v).map(k => ({ nome: nomes[k] || k, inicio: v[k].inicio || 0, fim: v[k].fim || 0, ms: v[k].ms || 0, esforco: v[k].esforco, derrubadas: v[k].derrubadas || 0, ultimaQueda: v[k].ultimaQueda || 0, erro: v[k].erro || null, versao: v[k].versao || "" })),
+    servidor: srv && srv.d && srv.d.t ? srv.d.t : 0,
+    verificadoEm: DIST ? DIST.verificadoEm || 0 : 0
+  };
+}
+
+function pacotePainel(dados, estado) {
+  const DIST = globalThis.MONITOR_CARREGADOR || null;
+  const srv = lerJSON("tempos-servidor.json", null);
   const cfg = {
     carregadorDesatualizado: !!(DIST && DIST.carregadorDesatualizado),
-    uf: estado.uf, ufSalva: estado.ufSalva, aba: estado.aba || "resumo",
-    ufs: SEFAZ.ufs, nomes: SEFAZ.nomes, lacuna: CONFIG.lacunaMaxMin,
+    uf: estado.uf, ufSalva: estado.ufSalva, aba: estado.aba || "resumo", filtro: estado.filtro || null,
+    ufs: SEFAZ.ufs, nomes: SEFAZ.nomes, lacuna: CONFIG.lacunaMaxMin, mapaBR: MAPA_BR,
     maxComponents: CONFIG.maxComponents, version: VERSION, temasNoticia: TEMAS_NOTICIA.map(t => ({ id: t.id, nome: t.nome })),
     fontesNoticia: NEWS_SOURCES.map(f => f.name), materias: materiasDaLista(dados.noticias),
     alertas: prefsAlertas(), enviados: lerJSON("alertas.json", []).slice(0, 25), servico: estado.servico || null,
-    auto: CONFIG.autoAtualizarSeg || 0, restaurar: estado.restaurar || null,
+    auto: CONFIG.autoAtualizarSeg || 0, restaurar: estado.restaurar || null, salvo: !!dados.salvo,
+    grupos: situacaoGrupos(dados.servicos, dados.sefaz), iconesGrupo: ICONES_GRUPO,
+    foraHoje: quedasDeHoje(dados.servicos, dados.historico, Date.now()).slice(0, 8),
+    favoritos: favoritos(), tempos: { aqui: lerJSON("tempos.json", {}), servidor: (srv && srv.d) || {} },
+    saude: saudeMonitor(),
     servicosAlerta: SERVICES.map(sv => ({ nome: sv.name, cat: sv.category, dominio: sv.domain, semApi: sv.type === "link", br: sv.group === "Brasil" }))
       .filter(sv => !sv.semApi)
   };
+  return { dados, cfg };
+}
 
+function montarHTML(dados, estado) {
+  const DIST = globalThis.MONITOR_CARREGADOR || null;
+  const pac = pacotePainel(dados, estado);
   return `<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -3082,11 +3852,11 @@ function montarHTML(dados, estado) {
 <style>${CSS}</style>
 </head>
 <body>
-
+<div id="app">
 <div class="top">
   <div>
-    <div class="brand">Central de status</div>
     <h1>Monitor <span class="ver" title="Versão em uso">v${VERSION}</span></h1>
+    <div class="vivo" id="vivo"><i></i><span></span></div>
   </div>
   <button class="round" id="btnAtualizar" aria-label="Atualizar">${ICONES.refresh}</button>
 </div>
@@ -3133,16 +3903,26 @@ function montarHTML(dados, estado) {
 </nav>
 <div class="toast" id="toast"></div>
 <div class="sheet" id="materia" aria-hidden="true"></div>
+</div>
 
 <script>
-const DATA = ${json(dados)};
-const CFG = ${json(cfg)};
 ${linhaDoTempo.toString()}
 ${quedasDoDia.toString()}
 ${avisosDoDia.toString()}
 ${linhaTempoSefaz.toString()}
 ${quedasSefaz.toString()}
-(${clientApp.toString()})(DATA, CFG);
+const APP = ${clientApp.toString()};
+const CORPO = document.getElementById("app").innerHTML;
+const DATA = ${jsonSeguro(pac.dados)};
+const CFG = ${jsonSeguro(pac.cfg)};
+APP(DATA, CFG);
+// dados novos com o painel aberto: troca o conteúdo sem recarregar a página (não pisca)
+window.__trocar = (dados, cfg) => {
+  document.getElementById("app").innerHTML = CORPO;
+  document.body.style.overflow = "";
+  APP(dados, cfg);
+  return true;
+};
 </script>
 </body>
 </html>`;
@@ -3236,6 +4016,139 @@ function clientApp(DATA, CFG) {
     }).join("");
   }
 
+  // ---------- tempo de resposta (linha das últimas 24 h) ----------
+  const AZUL = "#4C8DF0", COBRE = "#C77D2E"; // este iPhone · servidor do GitHub
+  const TEMPOS = CFG.tempos || { aqui: {}, servidor: {} };
+  const agoraMin = () => Date.now() / 60000;
+  const serie = (origem, nome) => ((TEMPOS[origem] || {})[nome] || []).filter(p => p[0] >= agoraMin() - 1440);
+  const mediana = v => { const a = v.slice().sort((x, y) => x - y); return a.length ? a[Math.floor(a.length / 2)] : 0; };
+  // sem leitura por mais de 3 h, a linha se interrompe
+  const trechos = pts => pts.reduce((r, p) => {
+    const u = r[r.length - 1], ant = u && u[u.length - 1];
+    if (!p[1]) return r;
+    if (ant && p[0] - ant[0] <= 180) u.push(p); else r.push([p]);
+    return r;
+  }, []);
+  const tetoBonito = v => [500, 1000, 2000, 3000, 4000, 6000, 8000, 10000, 15000, 20000, 30000, 60000].find(x => x >= v * 1.08) || Math.ceil(v / 10000) * 10000;
+  const eixo = ms => ms === 0 ? "0" : ms < 1000 ? ms + " ms" : String(ms / 1000).replace(".", ",") + " s";
+
+  // linha pequena para as listas: só a forma, sem eixos
+  function faisca(nome, larg, alt) {
+    let pts = serie("aqui", nome);
+    if (pts.filter(p => p[1]).length < 3) pts = serie("servidor", nome);
+    const bons = pts.filter(p => p[1]);
+    if (bons.length < 3) return "";
+    const t0 = agoraMin() - 1440, max = Math.max(1000, ...bons.map(p => p[1])) * 1.05;
+    const x = t => ((t - t0) / 1440 * (larg - 6) + 2).toFixed(1), y = v => (alt - 3 - v / max * (alt - 6)).toFixed(1);
+    const linhas = trechos(pts).map(tr => tr.length > 1
+      ? `<path d="M${tr.map(p => x(p[0]) + " " + y(p[1])).join("L")}" fill="none" stroke="${AZUL}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`
+      : `<circle cx="${x(tr[0][0])}" cy="${y(tr[0][1])}" r="1.3" fill="${AZUL}"/>`).join("");
+    const quedas = pts.filter(p => !p[1]).map(p => `<circle cx="${x(p[0])}" cy="${alt - 3}" r="2.200" fill="var(--red)"/>`).join("");
+    const u = pts[pts.length - 1];
+    return `<svg class="spk" width="${larg}" height="${alt}" aria-hidden="true">${linhas}${quedas}${u[1] ? `<circle cx="${x(u[0])}" cy="${y(u[1])}" r="2.800" fill="${AZUL}" stroke="var(--card)" stroke-width="1.500"/>` : ""}</svg>`;
+  }
+
+  // gráfico grande: toque e arraste para ver a hora e o tempo
+  const GRAF = {};
+  function graficoHTML(nome, opts) {
+    opts = opts || {};
+    const a = serie("aqui", nome), g = serie("servidor", nome);
+    const fmt = opts.fmt || msTexto;
+    const todos = a.concat(g).filter(p => p[1]);
+    if (todos.length < 2) return `<div class="small">O gráfico começa a aparecer depois de algumas leituras.</div>`;
+    // fonte que só dá segundos inteiros: sem nada acima do mínimo, a linha seria só um serrote
+    if (opts.minimo && todos.every(p => p[1] <= opts.minimo)) return `<div class="small">✓ Respondeu em até ${esc(msTexto(opts.minimo).replace(",0", ""))} nas ${todos.length} leituras das últimas 24 h.</div>`;
+    const W = Math.min(window.innerWidth, 620) - 66, H = 142, ESQ = 34, BAIXO = 20, TOPO = 8;
+    const t1 = agoraMin(), t0 = t1 - 1440;
+    const max = tetoBonito(Math.max(...todos.map(p => p[1])));
+    const x = t => ESQ + (t - t0) / 1440 * (W - ESQ - 8), y = v => TOPO + (1 - v / max) * (H - TOPO - BAIXO);
+    const linha = (pts, cor, area) => trechos(pts).map(tr => {
+      if (tr.length === 1) return `<circle cx="${x(tr[0][0]).toFixed(1)}" cy="${y(tr[0][1]).toFixed(1)}" r="2.500" fill="${cor}"/>`;
+      const d = "M" + tr.map(p => x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("L");
+      return (area ? `<path d="${d}L${x(tr[tr.length - 1][0]).toFixed(1)} ${y(0)}L${x(tr[0][0]).toFixed(1)} ${y(0)}Z" fill="${cor}" opacity=".12"/>` : "") +
+        `<path d="${d}" fill="none" stroke="${cor}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    }).join("");
+    const quedas = a.concat(g).filter(p => !p[1]).map(p => `<g><circle cx="${x(p[0]).toFixed(1)}" cy="${y(0)}" r="4.500" fill="var(--red)" stroke="var(--card)" stroke-width="2"/></g>`).join("");
+    const horas = [];
+    const h0 = new Date(t0 * 60000); h0.setMinutes(0, 0, 0);
+    for (let t = h0.getTime() + 3600000; t < t1 * 60000; t += 3600000) if (new Date(t).getHours() % 6 === 0) horas.push(t);
+    const principal = a.filter(p => p[1]).length >= 2 ? a : g;
+    const bons = principal.filter(p => p[1]);
+    const normal = bons.length >= 5 ? mediana(bons.map(p => p[1])) : 0;
+    const fim = principal[principal.length - 1], pico = bons.reduce((m, p) => (p[1] > m[1] ? p : m), bons[0]);
+    const duas = a.some(p => p[1]) && g.some(p => p[1]);
+    const id = "g" + (graficoHTML.n = (graficoHTML.n || 0) + 1);
+    GRAF[id] = { pts: a.map(p => p.concat("este iPhone")).concat(g.map(p => p.concat("servidor do GitHub"))).sort((p, q) => p[0] - q[0]), x, y, fmt, W };
+    const cab = `<div><b>${fim[1] ? esc(fmt(fim[1])) : "Fora do ar"}</b><small>${esc(hora(fim[0] * 60000))}${principal === g ? " · servidor do GitHub" : ""}</small></div>
+      <div class="dir"><small>${normal ? "normal " + esc(fmt(normal)) + "<br>" : ""}pico ${esc(fmt(pico[1]))} às ${esc(hora(pico[0] * 60000))}</small></div>`;
+    GRAF[id].cab = cab;
+    const tabela = GRAF[id].pts.slice(-12).reverse().map(p => `<tr><td>${esc(quando(p[0] * 60000))}</td><td>${esc(p[2])}</td><td>${p[1] ? esc(fmt(p[1])) : "fora do ar"}</td></tr>`).join("");
+    return `<div class="gf" data-gf="${id}"><div class="gf-topo">${cab}</div>
+      <svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="Tempo de resposta de ${esc(nome)} nas últimas 24 horas">
+        ${[0, max / 2, max].map(v => `<line x1="${ESQ}" x2="${W - 8}" y1="${y(v)}" y2="${y(v)}" stroke="rgba(255,255,255,.08)"/><text x="${ESQ - 6}" y="${y(v) + 3.5}" text-anchor="end">${eixo(v)}</text>`).join("")}
+        ${horas.map(t => `<text x="${x(t / 60000).toFixed(1)}" y="${H - 4}" text-anchor="middle">${new Date(t).getHours()}h</text>`).join("")}
+        ${normal ? `<line x1="${ESQ}" x2="${W - 8}" y1="${y(normal)}" y2="${y(normal)}" stroke="var(--muted)" stroke-width="1.500" stroke-dasharray="6 4" opacity=".8"/>` : ""}
+        ${linha(g, COBRE, principal === g)}${linha(a, AZUL, true)}${quedas}
+        ${fim[1] ? `<circle cx="${x(fim[0]).toFixed(1)}" cy="${y(fim[1]).toFixed(1)}" r="4.500" fill="${principal === g ? COBRE : AZUL}" stroke="var(--card)" stroke-width="2"/>` : ""}
+        <g class="mira" style="display:none"><line y1="${TOPO}" y2="${H - BAIXO}" stroke="#fff" stroke-width="1" opacity=".7"/><circle r="5" fill="#fff" stroke="var(--card)" stroke-width="2"/></g>
+      </svg>
+      <div class="gf-leg">${a.some(p => p[1]) ? `<span><i style="background:${AZUL}"></i>este iPhone</span>` : ""}${g.some(p => p[1]) ? `<span><i style="background:${COBRE}"></i>servidor (fora do Brasil)</span>` : ""}${normal ? `<span><i style="background:repeating-linear-gradient(90deg,var(--muted) 0 5px,transparent 5px 8px)"></i>normal</span>` : ""}${quedas ? `<span><i style="background:var(--red);width:8px;height:8px;border-radius:50%"></i>fora do ar</span>` : ""}</div>
+      <details><summary>Ver números</summary><table>${tabela}</table></details></div>`;
+  }
+  function mirar(e) {
+    const box = e.target.closest && e.target.closest("[data-gf]");
+    const svg = e.target.closest && e.target.closest(".gf svg");
+    if (!box || !svg) return;
+    const G = GRAF[box.dataset.gf];
+    if (!G) return;
+    const r = svg.getBoundingClientRect(), px = (e.clientX - r.left) / r.width * G.W;
+    let m = G.pts[0];
+    G.pts.forEach(p => { if (Math.abs(G.x(p[0]) - px) <= Math.abs(G.x(m[0]) - px)) m = p; });
+    const mira = svg.querySelector(".mira"), X = G.x(m[0]).toFixed(1);
+    mira.style.display = "";
+    mira.firstElementChild.setAttribute("x1", X); mira.firstElementChild.setAttribute("x2", X);
+    mira.lastElementChild.setAttribute("cx", X); mira.lastElementChild.setAttribute("cy", G.y(m[1]).toFixed(1));
+    box.querySelector(".gf-topo").innerHTML = `<div><b>${m[1] ? esc(G.fmt(m[1])) : "Fora do ar"}</b><small>${esc(quando(m[0] * 60000))} · ${esc(m[2])}</small></div>`;
+  }
+  function soltar(e) {
+    const box = e.target.closest && e.target.closest("[data-gf]");
+    if (!box || !GRAF[box.dataset.gf]) return;
+    box.querySelector(".mira").style.display = "none";
+    box.querySelector(".gf-topo").innerHTML = GRAF[box.dataset.gf].cab;
+  }
+  // esta função roda de novo a cada atualização: "on…" troca o ouvinte em vez de somar outro
+  const APPEL = $("app");
+  APPEL.onpointerdown = APPEL.onpointermove = mirar;
+  APPEL.onpointerup = APPEL.onpointercancel = APPEL.onpointerleave = soltar;
+
+  // ---------- "ao vivo" no cabeçalho ----------
+  let lendo = !!CFG.salvo && !DATA.semRede;
+  function renderVivo() {
+    const el = $("vivo"), t = Date.parse(DATA.atualizado) || 0;
+    const seg = Math.round((Date.now() - t) / 1000);
+    const idade = !t ? "sem leitura ainda" : seg < 45 ? "agora mesmo" : seg < 3600 ? "há " + Math.max(1, Math.round(seg / 60)) + " min" : quando(t);
+    el.className = "vivo" + (DATA.semRede ? " off" : lendo ? " lendo" : "");
+    el.lastElementChild.textContent = DATA.semRede ? "Sem internet · dados " + (seg < 3600 ? "de " + idade : "das " + quando(t))
+      : lendo ? "Atualizando… · dados " + (seg < 3600 ? "de " + idade : "das " + quando(t))
+      : (CFG.auto ? "Ao vivo · atualizado " : "Atualizado ") + idade;
+  }
+  clearInterval(window.__relogio);
+  window.__relogio = setInterval(renderVivo, 10000);
+
+  // ---------- favoritos ----------
+  const FAV = new Set(CFG.favoritos || []);
+  const estrela = n => `<button class="estrela ${FAV.has(n) ? "on" : ""}" data-fav="${esc(n)}" aria-label="${FAV.has(n) ? "Tirar dos favoritos" : "Pôr nos favoritos"}">${FAV.has(n) ? "★" : "☆"}</button>`;
+  function trocarFavorito(b) {
+    const n = b.dataset.fav;
+    FAV.has(n) ? FAV.delete(n) : FAV.add(n);
+    CFG.favoritos = [...FAV];
+    b.classList.toggle("on", FAV.has(n));
+    b.textContent = FAV.has(n) ? "★" : "☆";
+    enviar("favoritos?d=" + encodeURIComponent(JSON.stringify([...FAV])));
+    toast(FAV.has(n) ? "★ " + n + " nos favoritos" : n + " saiu dos favoritos");
+    renderResumo();
+  }
+
   // ---------- avisos (Monitor WebMania) ----------
   if (!R) avisos.filter(i => !i.fim).forEach(i => st.avAbertos.add(i.id));
   function avisosHTML() {
@@ -3277,7 +4190,7 @@ function clientApp(DATA, CFG) {
   }
   document.querySelectorAll(".tabbar button").forEach(b => b.addEventListener("click", () => mudarAba(b.dataset.aba)));
   $("btnAtualizar").addEventListener("click", () => {
-    $("btnAtualizar").classList.add("spin");
+    window.mostrarCarregando();
     enviar("atualizar?aba=" + st.aba + "&uf=" + st.uf);
   });
 
@@ -3292,43 +4205,88 @@ function clientApp(DATA, CFG) {
   if (autRuins.length) document.querySelector('.tabbar button[data-aba="sefaz"]').insertAdjacentHTML("beforeend", `<span class="badge" style="background:var(--yellow);color:#1a1200">${autRuins.length}</span>`);
 
   // ---------- RESUMO ----------
+  function anelHTML() {
+    const partes = [[cont[1], "rgba(255,255,255,.95)"], [cont[2], "#FFCB6B"], [cont[3], "#FF5C6C"], [cont[0], "rgba(255,255,255,.3)"]].filter(p => p[0]);
+    const R1 = 51, C = 2 * Math.PI * R1, pesos = partes.map(p => Math.max(p[0] / monit.length, 0.045)), soma = pesos.reduce((a, b) => a + b, 0) || 1;
+    let de = 0;
+    const arcos = partes.map((p, i) => {
+      const f = pesos[i] / soma, vao = partes.length > 1 ? 3 : 0;
+      const a = `<circle cx="58" cy="58" r="${R1}" fill="none" stroke="${p[1]}" stroke-width="12" stroke-dasharray="${Math.max(0, f * C - vao).toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-(de * C + vao / 2)).toFixed(2)}" transform="rotate(-90 58 58)"/>`;
+      de += f;
+      return a;
+    }).join("");
+    return `<div class="anel"><svg viewBox="0 0 116 116" aria-hidden="true"><circle cx="58" cy="58" r="${R1}" fill="none" stroke="rgba(255,255,255,.16)" stroke-width="12"/>${arcos}</svg><div><b>${cont[1]}</b><span>DE ${monit.length} OK</span></div></div>`;
+  }
+
+  function saudeHTML() {
+    const S = CFG.saude || { widgets: [] };
+    const linhas = S.widgets.sort((a, b) => b.fim - a.fim).map(w => {
+      const parado = !w.fim && Date.now() - w.inicio > 60000, velho = Date.now() - (w.fim || w.inicio) > 3 * 3600000;
+      const txt = parado ? "interrompido " + quando(w.inicio) : quando(w.fim) + " · " + (w.ms / 1000).toFixed(1).replace(".", ",") + " s";
+      return `<div class="kv"><span>Widget ${esc(w.nome)}</span><b class="${parado || velho || w.erro ? "ruim" : ""}">${esc(txt)}</b></div>` +
+        (w.derrubadas ? `<div class="small" style="padding:4px 0 6px">O iOS interrompeu ${w.derrubadas} ${w.derrubadas === 1 ? "atualização" : "atualizações"} (a última ${esc(quando(w.ultimaQueda))}). ${w.esforco < 2 ? "Por isso ele está lendo menos coisas e volta ao normal sozinho." : "Já voltou ao normal."}</div>` : "") +
+        (w.erro ? `<div class="err">${esc(w.erro)}</div>` : "");
+    }).join("");
+    return `<div class="h2"><b>Saúde do monitor</b></div>
+      <div class="card saude">
+        ${linhas || `<div class="kv"><span>Widget</span><b>ainda não rodou nesta versão</b></div>`}
+        <div class="kv"><span>Servidor do GitHub</span><b class="${S.servidor && Date.now() - S.servidor > 6 * 3600000 ? "ruim" : ""}">${S.servidor ? esc(atras(S.servidor)) : "sem resumo ainda"}</b></div>
+        <div class="kv" style="border:0"><span>Versão</span><b>${esc(CFG.version)}${S.verificadoEm ? " · conferida " + esc(atras(S.verificadoEm)) : ""}</b></div>
+      </div>`;
+  }
+
   function renderResumo() {
     const nUF = nivelUF(st.uf);
-    const pior = Math.max(cont[3] ? 3 : cont[2] ? 2 : cont[1] ? 1 : 0, nUF >= 2 ? nUF : 0);
-    const titulo = cont[3] ? cont[3] + (cont[3] > 1 ? " serviços fora do ar" : " serviço fora do ar")
-      : cont[2] ? cont[2] + (cont[2] > 1 ? " serviços em atenção" : " serviço em atenção")
-      : cont[1] ? "Tudo operando normalmente" : "Sem conexão com as APIs";
-    const extraSefaz = nUF >= 2 ? ` · SEFAZ ${st.uf} ${textoSefaz(nUF).toLowerCase()}` : "";
-    const hc = ["rgba(141,152,173,.25)", "rgba(67,201,154,.28)", "rgba(245,185,95,.3)", "rgba(241,107,117,.35)"][pior];
-    const ico = ["📡", "✅", "⚠️", "🚨"][pior];
+    const muitos = cont[2] >= 5;
+    const grav = cont[3] || nUF === 3 ? 3 : nUF === 2 || muitos ? 2 : cont[1] ? 1 : 0;
+    const titulo = nUF === 3 ? `SEFAZ ${st.uf} fora do ar`
+      : cont[3] === 1 ? problemas.find(s => s.level === 3).name + " fora do ar"
+      : cont[3] ? cont[3] + " serviços fora do ar"
+      : nUF === 2 ? `SEFAZ ${st.uf} instável`
+      : muitos ? cont[2] + " com instabilidade"
+      : cont[2] ? "Nada fora do ar" : cont[1] ? "Tudo normal" : "Sem conexão com as APIs";
+    const fora = CFG.foraHoje || [];
+    const sub = fora.length ? (fora.length === 1 ? "1 queda hoje" : (fora.length === 8 ? "8 ou mais" : fora.length) + " quedas hoje") + ": " + [...new Set(fora.map(f => f.nome))].slice(0, 3).join(", ")
+      : "Nenhum serviço caiu hoje";
     const info = mapa[st.uf] || {};
-    const aut = autPorCodigo(info.autorizador);
 
-    const atencao = problemas.map(s => `
+    const meuAut = (mapa[st.ufSalva || st.uf] || {}).autorizador;
+    const atencao = problemas.map(s => ({ peso: s.level * 2, html: `
       <div class="mini-row" data-svc="${esc(s.name)}"><img src="${logo(s.domain)}" onerror="this.style.visibility='hidden'">
-        <div class="grow"><div style="font-weight:800;font-size:14px">${esc(s.name)}</div><div class="cat">${esc(s.description || s.category)}</div></div>${pill(s.level)}</div>`).join("") +
-      autRuins.map(a => `
+        <div class="grow"><div style="font-weight:800;font-size:14.5px">${esc(s.name)}</div><div class="cat">${esc(s.description || s.category)}</div></div>${pill(s.level, s.level === 3 ? "FORA" : ehBR(s) ? BR_TXT[s.level] : "AVISO")}</div>` }))
+      .concat(autRuins.map(a => ({ peso: a.nivel * 2 + (a.codigo === meuAut ? 3 : 0), html: `
       <div class="mini-row" data-aut="${esc(a.codigo)}"><div class="logo" style="width:28px;height:28px;padding:0;display:grid;place-items:center;font-size:9px;font-weight:900">${esc(a.codigo.slice(0, 4))}</div>
-        <div class="grow"><div style="font-weight:800;font-size:14px">SEFAZ ${esc(a.codigo)}</div><div class="cat">${esc(a.servicos.filter(s => s.nivel >= 2).map(s => s.nome).join(", "))}</div></div>${pill(a.nivel, a.nivel === 3 ? "FORA" : "INSTÁVEL")}</div>`).join("");
+        <div class="grow"><div style="font-weight:800;font-size:14.5px">SEFAZ ${esc(a.codigo)}</div><div class="cat">${esc((a.servicos || []).filter(s => s.nivel >= 2).map(s => s.nome).join(", ") || (a.aviso ? a.aviso.msg || a.aviso.nome : ufsDoAut(a.codigo).join(", ")))}</div></div>${pill(a.nivel, a.nivel === 3 ? "FORA" : "INSTÁVEL")}</div>` })))
+      .sort((a, b) => b.peso - a.peso).map(x => x.html).join("");
+
+    const grupos = (CFG.grupos || []).map(g => `
+      <button class="grupo n${g.nivel}" data-grupo="${esc(g.id)}">${CFG.iconesGrupo[g.id] || ""}<span>${esc(g.nome)}</span><small>${g.ok}/${g.total}</small></button>`).join("");
+
+    const favs = [...FAV].map(n => servicos.find(s => s.name === n)).filter(s => s && s.type !== "link").map(s => `
+      <div class="fav" data-svc="${esc(s.name)}"><img class="logo sm" src="${logo(s.domain)}" onerror="this.style.visibility='hidden'">
+        <div class="grow"><div class="nm">${esc(s.name)}</div><div class="cat">${esc(s.level === 1 ? s.sub || s.category : s.description)}</div></div>
+        ${medidaHTML(s)}</div>`).join("");
+
+    const caidas = fora.map(f => `
+      <div class="queda" data-svc="${esc(f.nome)}"><span class="dot" style="background:var(--red)"></span><div><b>${esc(f.nome)}</b><small>~${esc(hora(f.ini))} – ${f.fim ? esc(hora(f.fim)) + " · " + esc(dur(f.fim - f.ini)) : "agora · em andamento há " + esc(dur(Date.now() - f.ini))}</small></div></div>`).join("");
 
     const destaque = NOT.filter(n => n.queda).slice(0, 1);
     const noticias = destaque.concat(NOT.filter(n => !destaque.includes(n)).slice(0, 4 - destaque.length)).map(n => itemNoticia(n, true)).join("");
+    const stat = (n, cor, rot) => `<div class="stat"><b>${n}</b><span><i style="background:${cor}"></i>${rot}</span></div>`;
 
     $("tab-resumo").innerHTML = `
-      <div class="hero" style="--hc:${hc}">
-        <div class="row"><div class="ico">${ico}</div>
-          <div><div class="ttl">${esc(titulo)}${esc(extraSefaz)}</div>
-          <div class="sub">Atualizado às ${hora(Date.parse(DATA.atualizado))}${CFG.auto ? " · atualiza sozinho a cada " + (CFG.auto >= 60 ? Math.round(CFG.auto / 60) + " min" : CFG.auto + " s") : ""} · ${monit.length} serviços · ${auts.length} autorizadores SEFAZ</div></div></div>
-      </div>
-      <div class="stats">
-        <div class="stat"><b style="color:var(--green)">${cont[1]}</b><span>Normais</span></div>
-        <div class="stat"><b style="color:var(--yellow)">${cont[2]}</b><span>Atenção</span></div>
-        <div class="stat"><b style="color:var(--red)">${cont[3]}</b><span>Fora</span></div>
-        <div class="stat"><b style="color:var(--muted)">${cont[0]}</b><span>Sem dados</span></div>
+      <div class="hero g${grav}">
+        <div class="row">${anelHTML()}
+          <div class="grow"><div class="ttl">${esc(titulo)}</div><div class="sub">${esc(sub)}</div></div></div>
+        <div class="stats">${stat(cont[1], "#fff", "normais")}${stat(cont[2], "#FFCB6B", cont[2] === 1 ? "aviso" : "avisos")}${stat(cont[3], "#FF8E98", "fora")}${stat(cont[0], "rgba(255,255,255,.4)", "sem dados")}</div>
       </div>
 
       ${CFG.carregadorDesatualizado ? `<div class="banner" style="border-color:rgba(245,185,95,.5)"><span style="font-size:24px">⚠️</span><div><b>Reinstale o carregador</b><small>Troque o conteúdo do script Monitor pelo instalar.js do repositório (são 14 linhas).</small></div></div>` : ""}
-      ${!AL.ativo ? `<div class="banner" id="bannerAlertas"><span style="font-size:24px">🔔</span><div><b>Receba alertas quando algo cair</b><small>Escolha quais serviços e níveis avisar</small></div></div>` : ""}
+
+      ${atencao ? `<div class="h2"><b>Precisa de atenção</b><small>${problemas.length + autRuins.length}</small></div><div class="card" style="padding:5px 16px">${atencao}</div>` : ""}
+
+      <div class="h2"><b>Tudo que eu vigio</b><small>${monit.length} serviços · ${auts.length} SEFAZ</small></div>
+      <div class="grupos">${grupos}</div>
 
       <div class="h2"><b>SEFAZ ${esc(st.uf)}</b><a href="#" id="verSefaz">Ver estados →</a></div>
       <div class="card tap" id="cardUF">
@@ -3340,46 +4298,70 @@ function clientApp(DATA, CFG) {
         ${tlHTML(info.autorizador, "a", { ticks: true })}
         <div style="margin-top:10px">${quedasHTML(info.autorizador, "a")}</div>
         ${respHTML(st.uf, true) ? `<div style="margin-top:10px">${respHTML(st.uf, true)}</div>` : ""}
-        ${sefaz.desatualizado ? `<div class="err">Fontes da SEFAZ fora agora — mostrando a leitura das ${hora(Date.parse(sefaz.lidoEm))}.</div>` : ""}
+        ${sefaz.desatualizado && sefaz.lidoEm ? `<div class="err">Fontes da SEFAZ fora agora — mostrando a leitura das ${hora(Date.parse(sefaz.lidoEm))}.</div>` : ""}
         ${!sefaz.ok && sefaz.erro ? `<div class="err">SEFAZ: ${esc(sefaz.erro)}</div>` : ""}
       </div>
 
-      ${brasil.length ? `<div class="h2"><b>Serviços do Brasil</b><a href="#" id="verBrasil">Ver todos →</a></div>
-      <div class="card tap" id="cardBrasil">${contagemBR()}
-        <div class="br-grid">${brasil.slice().sort(ordemBR).map(s => `<span><i style="background:${COR[s.level]}"></i>${esc(s.name)}</span>`).join("")}</div>
-      </div>` : ""}
+      <div class="h2"><b>Favoritos</b><a href="#" id="verBrasil">Escolher ☆ →</a></div>
+      <div class="card" style="padding:4px 16px">${favs || `<div class="empty" style="padding:18px 6px">Toque na estrela de um serviço, na aba Brasil ou Serviços, para ele aparecer aqui.</div>`}</div>
 
-      <div class="h2"><b>Precisa de atenção</b><small>${problemas.length + autRuins.length || ""}</small></div>
-      <div class="card">${atencao || `<div class="empty" style="padding:14px">🎉 Nada a reportar. Tudo rodando.</div>`}</div>
+      ${caidas ? `<div class="h2"><b>Quedas de hoje</b><small>${fora.length === 8 ? "últimas 8" : fora.length}</small></div><div class="card" style="padding:5px 16px">${caidas}</div>` : ""}
 
-      ${noticias ? `<div class="h2"><b>Notícias tech</b><a href="#" id="verNoticias">Ver todas →</a></div><div id="resumo-noticias">${noticias}</div>` : ""}`;
+      ${!AL.ativo ? `<div class="banner" id="bannerAlertas"><span style="font-size:24px">🔔</span><div><b>Receba alertas quando algo cair</b><small>Escolha quais serviços e níveis avisar</small></div></div>` : ""}
+
+      ${noticias ? `<div class="h2"><b>Notícias tech</b><a href="#" id="verNoticias">Ver todas →</a></div><div id="resumo-noticias">${noticias}</div>` : ""}
+      ${saudeHTML()}`;
 
     $("verSefaz").onclick = e => { e.preventDefault(); mudarAba("sefaz"); };
-    const vb = $("verBrasil"); if (vb) vb.onclick = e => { e.preventDefault(); mudarAba("brasil"); };
-    const cb = $("cardBrasil"); if (cb) cb.onclick = () => mudarAba("brasil");
+    $("verBrasil").onclick = e => { e.preventDefault(); mudarAba("brasil"); };
     const ba = $("bannerAlertas"); if (ba) ba.onclick = () => mudarAba("alertas");
     $("cardUF").onclick = () => mudarAba("sefaz");
     const vn = $("verNoticias"); if (vn) vn.onclick = e => { e.preventDefault(); mudarAba("noticias"); };
     const rn = $("resumo-noticias"); if (rn) rn.onclick = cliqueNoticia;
-    document.querySelectorAll("#tab-resumo [data-svc]").forEach(el => el.onclick = () => {
-      const i = servicos.findIndex(s => s.name === el.dataset.svc);
-      if (i >= 0 && ehBR(servicos[i])) { st.brAbertos.add(servicos[i].name); renderBrasil(); mudarAba("brasil"); return; }
-      st.abertos.add(i); renderServicos(); mudarAba("servicos");
+    document.querySelectorAll("#tab-resumo [data-grupo]").forEach(el => el.onclick = () => {
+      const g = CFG.grupos.find(x => x.id === el.dataset.grupo);
+      abrirLista(g.aba, g.filtro);
     });
+    document.querySelectorAll("#tab-resumo [data-svc]").forEach(el => el.onclick = () => abrirServico(el.dataset.svc));
     document.querySelectorAll("#tab-resumo [data-aut]").forEach(el => el.onclick = () => {
       st.autAbertos.add(el.dataset.aut); renderSefaz(); mudarAba("sefaz");
     });
   }
 
+  // abre uma aba já filtrada (ícones do Resumo e do widget)
+  function abrirLista(aba, filtro) {
+    if (aba === "brasil") { st.brCat = filtro || "Todos"; renderBrasil(); }
+    else if (aba === "servicos") { filtrarGrupo(filtro || "Todos"); }
+    mudarAba(aba);
+  }
+  function abrirServico(nome) {
+    const i = servicos.findIndex(s => s.name === nome);
+    if (i < 0) return;
+    const br = ehBR(servicos[i]);
+    if (br) { st.brCat = "Todos"; st.brAbertos.add(nome); renderBrasil(); }
+    else { st.abertos.add(i); filtrarGrupo("Todos"); }
+    mudarAba(br ? "brasil" : "servicos");
+    const el = [...document.querySelectorAll(br ? "[data-br]" : "#lista-servicos [data-i]")].find(e => (br ? e.dataset.br === nome : Number(e.dataset.i) === i));
+    if (el) window.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + window.scrollY - 70));
+  }
+
+  // lado direito das linhas: forma do tempo de resposta e o número; a etiqueta só quando há problema
+  function medidaHTML(s) {
+    const a = s.ativo;
+    if (!a) return s.level === 1 ? `<span class="ponto" style="background:var(--green)" title="Normal"></span>` : pill(s.level, s.level === 3 ? "FORA" : s.level === 2 ? "AVISO" : "SEM DADOS");
+    const tempo = `<span class="ms ${s.level === 2 ? "lento" : ""}">${s.level === 1 ? `<span class="ponto" style="background:var(--green);width:7px;height:7px;margin-right:6px"></span>` : ""}${esc(msTexto(a.ms))}</span>`;
+    return `<div class="medida">${faisca(s.name, 66, 22)}${s.level === 1 ? tempo : s.level === 2 ? tempo + pill(2, BR_TXT[2]) : pill(s.level, BR_TXT[s.level])}</div>`;
+  }
+
   // ---------- SERVIÇOS ----------
   const GRUPOS = [["Todos", "Todos"], ["Cloud", "Nuvem"], ["Comunicação", "Comunicação"], ["Desenvolvedor", "Desenvolvedor"], ["Microsoft", "Microsoft"], ["Problemas", "⚠ Com problema"]];
   $("chips-grupos").innerHTML = GRUPOS.map(([v, r]) => `<button class="chip ${v === "Todos" ? "active" : ""}" data-g="${esc(v)}">${esc(r)}</button>`).join("");
-  $("chips-grupos").onclick = e => {
-    const b = e.target.closest(".chip"); if (!b) return;
-    st.grupo = b.dataset.g;
-    document.querySelectorAll("#chips-grupos .chip").forEach(c => c.classList.toggle("active", c === b));
+  function filtrarGrupo(g) {
+    st.grupo = g;
+    document.querySelectorAll("#chips-grupos .chip").forEach(c => c.classList.toggle("active", c.dataset.g === g));
     renderServicos();
-  };
+  }
+  $("chips-grupos").onclick = e => { const b = e.target.closest(".chip"); if (b) filtrarGrupo(b.dataset.g); };
   $("busca-servicos").addEventListener("input", renderServicos);
 
   function renderServicos() {
@@ -3423,17 +4405,19 @@ function clientApp(DATA, CFG) {
         <article class="svc l${s.level} ${aberto ? "open" : ""}">
           <div class="svc-head" data-i="${i}">
             <img class="logo" src="${logo(s.domain)}" onerror="this.style.visibility='hidden'">
-            <div class="grow"><div class="name">${esc(s.name)}</div><div class="cat">${esc(s.category)}</div>${isLink ? "" : tlHTML(s.name, "s", { mini: true })}</div>
-            ${isLink ? pill(0, s.status || "SÓ PÁGINA") : pill(s.level)}
+            <div class="grow"><div class="name">${esc(s.name)}</div><div class="cat">${esc(s.level >= 2 && s.description ? s.description : s.category)}</div>${isLink ? "" : tlHTML(s.name, "s", { mini: true })}</div>
+            ${isLink ? pill(0, s.status || "SÓ PÁGINA") : medidaHTML(s)}
             <svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
           </div>
           <div class="det">${det}
-            <div class="foot"><a class="btn" href="${esc(s.page)}">Página oficial ↗</a></div>
+            <div class="foot"><a class="btn" href="${esc(s.page)}">Página oficial ↗</a>${isLink ? "" : estrela(s.name)}</div>
           </div>
         </article>`;
     }).join("");
   }
   $("lista-servicos").addEventListener("click", e => {
+    const fv = e.target.closest("[data-fav]");
+    if (fv) { trocarFavorito(fv); return; }
     const ac = e.target.closest("[data-acao]");
     if (ac) { enviar(ac.dataset.acao); return; }
     const og = e.target.closest("[data-orig]");
@@ -3468,7 +4452,8 @@ function clientApp(DATA, CFG) {
   function renderBrasil() {
     if (!brasil.length) { $("tab-brasil").innerHTML = `<div class="empty">Nenhum serviço do Brasil configurado.</div>`; return; }
     const ini = inicioHoje();
-    const nLocal = HIST.filter(l => l.t >= ini && !l.o).length, nGit = HIST.filter(l => l.t >= ini && l.o === "g").length;
+    const soma = f => HIST.filter(l => l.t >= ini && f(l)).reduce((n, l) => n + (l.n || 1), 0);
+    const nLocal = soma(l => !l.o), nGit = soma(l => l.o === "g");
     const lista = brasil.filter(s => st.brCat === "Todos" || (st.brCat === "Problemas" ? s.level >= 2 : s.category === st.brCat)).sort(ordemBR);
     const cats = CATS_BR.filter(([v]) => v === "Todos" || v === "Problemas" || brasil.some(s => s.category === v));
 
@@ -3481,10 +4466,11 @@ function clientApp(DATA, CFG) {
           <div class="svc-head" data-br="${esc(s.name)}">
             <img class="logo sm" src="${logo(s.domain)}" onerror="this.style.visibility='hidden'">
             <div class="grow"><div class="name">${esc(s.name)}</div><div class="cat">${esc(sub)}</div>${tlHTML(s.name, "s", { mini: true })}</div>
-            <span class="ms ${s.level === 2 ? "lento" : ""}">${esc(msTexto(a.ms))}</span>
-            ${pill(s.level, BR_TXT[s.level])}
+            ${medidaHTML(s)}
           </div>
           <div class="det">
+            <div class="lbl"><span>Tempo de resposta · 24 h</span><span>toque e arraste</span></div>
+            ${aberto ? graficoHTML(s.name) : `<div data-graf="${esc(s.name)}"></div>`}
             <div class="lbl"><span>Hoje</span><span>${esc(s.category)}</span></div>
             ${tlHTML(s.name, "s", { ticks: true })}
             <div style="margin-top:8px">${quedasHTML(s.name, "s", ROT_BR)}</div>
@@ -3497,6 +4483,7 @@ function clientApp(DATA, CFG) {
             <div class="foot wrap">
               <a class="btn" href="${esc(s.page)}">Abrir site ↗</a>
               ${s.db ? `<a class="btn" href="https://downbrief.com/pt/status/${encodeURIComponent(s.db)}">${esc(s.dbTexto || "Relatos no DownBrief")} ↗</a>` : ""}
+              <span style="flex:1"></span>${estrela(s.name)}
             </div>
           </div>
         </article>`;
@@ -3504,12 +4491,9 @@ function clientApp(DATA, CFG) {
 
     $("tab-brasil").innerHTML = `
       <div class="card br-top">
-        <div class="t">🇧🇷 Serviços do Brasil</div>
-        <div class="small">Verificação ativa: o app confere se o site de cada serviço responde e em quanto tempo. Não são relatos de usuários.</div>
+        <div class="t">Serviços do Brasil</div>
         ${contagemBR()}
-        <div class="small">Linha do tempo de hoje: ${nLocal} ${nLocal === 1 ? "leitura" : "leituras"} deste iPhone${nGit ? " + " + nGit + " do servidor do GitHub" : ""}.</div>
-        <div class="legend" style="margin-top:10px"><span><i style="background:var(--green)"></i>No ar</span><span><i style="background:var(--yellow)"></i>Lento</span><span><i style="background:var(--red)"></i>Fora</span><span><i style="background:rgba(255,255,255,.12)"></i>Sem leitura</span></div>
-        <div class="foot wrap"><a class="btn" href="https://downdetector.com.br/">Relatos de usuários no Downdetector ↗</a></div>
+        <div class="small">O app confere se cada site responde e em quanto tempo. Hoje: ${nLocal} ${nLocal === 1 ? "leitura" : "leituras"} deste iPhone${nGit ? " + " + nGit + " do servidor do GitHub" : ""}. Para relatos de quem usa, veja o <a href="https://downdetector.com.br/">Downdetector ↗</a></div>
       </div>
       <div class="chips" id="chips-br">${cats.map(([v, r]) => `<button class="chip ${v === st.brCat ? "active" : ""}" data-c="${esc(v)}">${esc(r)}</button>`).join("")}</div>
       <div class="meta"><span>${lista.length} ${lista.length === 1 ? "serviço" : "serviços"}</span><span>Problemas primeiro</span></div>
@@ -3521,9 +4505,13 @@ function clientApp(DATA, CFG) {
       renderBrasil();
     };
     $("lista-br").onclick = e => {
+      const fv = e.target.closest("[data-fav]");
+      if (fv) { trocarFavorito(fv); return; }
       const h = e.target.closest("[data-br]"); if (!h) return;
       const n = h.dataset.br;
       st.brAbertos.has(n) ? st.brAbertos.delete(n) : st.brAbertos.add(n);
+      const vaga = h.parentElement.querySelector("[data-graf]");
+      if (vaga) vaga.outerHTML = graficoHTML(n); // desenha só quando abre
       h.parentElement.classList.toggle("open");
     };
   }
@@ -3538,10 +4526,14 @@ function clientApp(DATA, CFG) {
     const corBg = ["rgba(141,152,173,.15)", "rgba(67,201,154,.16)", "rgba(245,185,95,.18)", "rgba(241,107,117,.2)"][n];
     const servs = aut ? aut.servicos : [];
 
-    const grade = CFG.ufs.map(u => {
+    const contaUF = [0, 0, 0, 0];
+    CFG.ufs.forEach(u => contaUF[nivelUF(u)]++);
+    // estados na posição aproximada do mapa; o canto vazio leva o resumo
+    const grade = CFG.mapaBR.map((fila, l) => fila.map((u, c) => {
+      if (!u) return l >= 6 && c >= 2 ? "" : '<span class="vaga"></span>';
       const nv = nivelUF(u);
       return `<button class="uf ${u === uf ? "sel" : ""} l${nv}" data-uf="${u}">${u === st.ufSalva ? '<span class="star">★</span>' : ""}${u}<i style="background:${COR[nv]}"></i></button>`;
-    }).join("");
+    }).join("")).join("") + `<div class="nota"><b>${contaUF[2] + contaUF[3] ? (contaUF[2] + contaUF[3]) + (contaUF[2] + contaUF[3] === 1 ? " estado com problema" : " estados com problema") : contaUF[1] ? "Todos os estados ok" : "Sem dados agora"}</b>${contaUF[3] ? contaUF[3] + " fora do ar" + (contaUF[2] ? " · " : "") : ""}${contaUF[2] ? contaUF[2] + (contaUF[2] === 1 ? " instável" : " instáveis") : ""}${contaUF[2] + contaUF[3] ? "<br>" : ""}Toque num estado para ver</div>`;
 
     const lista = auts.map(a => {
       const aberto = st.autAbertos.has(a.codigo);
@@ -3578,7 +4570,8 @@ function clientApp(DATA, CFG) {
         ${legenda}
         <div class="lbl"><span>Quedas e instabilidades</span></div>
         ${quedasHTML(info.autorizador, "a")}
-        ${integra && integra.estados[uf] ? `<div class="lbl"><span>Tempo de resposta</span><span>IntegraNotas</span></div>${respHTML(uf, false)}` : ""}
+        ${integra && integra.estados[uf] ? `<div class="lbl"><span>Tempo de resposta · 24 h</span><span>IntegraNotas</span></div>${respHTML(uf, false)}
+        <div style="margin-top:12px">${graficoHTML("SEFAZ " + uf, { minimo: 1000, fmt: ms => ms < 1000 ? "menos de 1 s" : msTexto(ms) })}</div>` : ""}
         <div class="lbl"><span>Serviços do ${esc(info.autorizador || "")}</span><span>portal NF-e</span></div>
         ${servs.length ? `<div class="svlist">${servs.map(s => `<div class="sv"><i style="background:${COR[s.nivel]}"></i><span>${esc(s.nome)}</span>${s.nivel === 0 && s.texto && s.texto !== "-" ? `<em>${esc(s.texto)}${/^\d+$/.test(s.texto) ? " s" : ""}</em>` : ""}</div>`).join("")}</div>`
           : `<div class="small">${sefaz.portalOk ? "Este autorizador não aparece na tabela do portal." : "O detalhe por serviço vem do portal oficial da NF-e, que não respondeu agora."}</div>`}
@@ -3593,12 +4586,12 @@ function clientApp(DATA, CFG) {
         ${!sefaz.ok && sefaz.erro ? `<div class="err">SEFAZ: ${esc(sefaz.erro)}</div>` : ""}
       </div>
 
+      <div class="h2"><b>Estados</b><small>${sefaz.verificacao ? "portal: " + esc(sefaz.verificacao) : ""}</small></div>
+      <div class="mapa">${grade}</div>
+
       <div class="h2"><b>Avisos recentes</b><small>Monitor WebMania</small></div>
       <div class="chips" id="chips-avisos">${["NF-e", "NFC-e", "CT-e", "MDF-e", "Todos"].map(f => `<button class="chip ${f === st.avFiltro ? "active" : ""}" data-f="${f}">${f}${f !== "Todos" && avisos.some(i => i.doc === f && !i.fim) ? " •" : ""}</button>`).join("")}</div>
       <div class="card list" id="lista-avisos">${avisosHTML()}</div>
-
-      <div class="h2"><b>Estados</b><small>${sefaz.verificacao ? "portal: " + esc(sefaz.verificacao) : ""}</small></div>
-      <div class="ufgrid">${grade}</div>
 
       <div class="h2"><b>Autorizadores</b><small>${autRuins.length ? autRuins.length + " com problema" : "todos ok"}</small></div>
       <div class="card list">${lista || `<div class="empty">Sem dados da SEFAZ agora.</div>`}</div>
@@ -3889,7 +4882,7 @@ function clientApp(DATA, CFG) {
     $("testeAlerta").onclick = () => { enviar("teste-alerta"); toast("Alerta de teste enviado"); };
   }
 
-  window.mostrarCarregando = () => $("btnAtualizar").classList.add("spin");
+  window.mostrarCarregando = () => { lendo = true; $("btnAtualizar").classList.add("spin"); renderVivo(); };
   window.__progresso = p => {
     let b = $("topo-prog");
     if (!b) { b = document.createElement("div"); b.id = "topo-prog"; document.body.appendChild(b); }
@@ -3905,6 +4898,8 @@ function clientApp(DATA, CFG) {
     if (i >= 0 && ehBR(servicos[i])) { st.brAbertos.add(servicos[i].name); st.aba = "brasil"; }
     else if (i >= 0) st.abertos.add(i);
   }
+  // aba já filtrada, quando se toca num ícone do widget
+  if (CFG.filtro && !R) { if (st.aba === "brasil") st.brCat = CFG.filtro; else if (st.aba === "servicos") st.grupo = CFG.filtro; }
   if (R) {
     st.grupo = R.grupo || st.grupo;
     st.regiao = R.regiao || st.regiao;
@@ -3917,19 +4912,21 @@ function clientApp(DATA, CFG) {
     (R.avAbertos || []).forEach(c => st.avAbertos.add(c));
     $("busca-servicos").value = R.buscaS || "";
     $("busca-noticias").value = R.buscaN || "";
-    document.querySelectorAll("#chips-grupos .chip").forEach(c => c.classList.toggle("active", c.dataset.g === st.grupo));
     chipsNoticias();
   }
+  document.querySelectorAll("#chips-grupos .chip").forEach(c => c.classList.toggle("active", c.dataset.g === st.grupo));
   // o app pergunta isto antes de atualizar sozinho: não recarrega no meio de um toque ou digitação
-  let ultimoToque = 0;
-  ["touchstart", "touchmove", "scroll", "keydown"].forEach(ev => window.addEventListener(ev, () => { ultimoToque = Date.now(); }, { passive: true }));
+  if (window.__toque === undefined) {
+    window.__toque = 0;
+    ["touchstart", "touchmove", "scroll", "keydown"].forEach(ev => window.addEventListener(ev, () => { window.__toque = Date.now(); }, { passive: true }));
+  }
   window.__estado = () => ({
     aba: st.aba, uf: st.uf, scroll: window.scrollY, grupo: st.grupo, regiao: st.regiao, tema: st.tema, avFiltro: st.avFiltro, materia: st.materia,
     brCat: st.brCat, brAbertos: [...st.brAbertos],
     abertos: [...st.abertos].map(i => servicos[i] && servicos[i].name).filter(Boolean),
     autAbertos: [...st.autAbertos], avAbertos: [...st.avAbertos],
     buscaS: $("busca-servicos").value, buscaN: $("busca-noticias").value,
-    ocupado: !!st.materia || Date.now() - ultimoToque < 4000 || !!(document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))
+    ocupado: !!st.materia || Date.now() - window.__toque < 2500 || !!(document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))
   });
   renderResumo();
   renderServicos();
@@ -3939,6 +4936,10 @@ function clientApp(DATA, CFG) {
   renderNoticias();
   mudarAba(["resumo", "servicos", "brasil", "sefaz", "alertas", "noticias"].includes(st.aba) ? st.aba : "resumo");
   if (R && R.scroll) window.scrollTo(0, R.scroll);
+  else if (CFG.servico && !R) abrirServico(CFG.servico);
+  if (lendo) $("btnAtualizar").classList.add("spin");
+  renderVivo();
+  window.__toque = 0; // a rolagem de volta não conta como toque
 }
 
 // ------------------------------------------------------------
@@ -3964,9 +4965,7 @@ if (config.runsInNotification) {
   Script.complete();
 
 } else if (config.runsInWidget || config.runsInAccessoryWidget) {
-  const { dados, anterior } = await carregarTudo({ widget: true, semNoticias: true });
-  await notificarMudancas(anterior, dados);
-  Script.setWidget(criarWidget(dados, ufEscolhida, config.widgetFamily || "medium", param.foco));
+  await rodarWidget(ufEscolhida, param.foco);
   Script.complete();
 
 } else if (params.acao === "m365") {
@@ -3974,15 +4973,15 @@ if (config.runsInNotification) {
   Script.complete();
 
 } else if (params.acao === "auto" || viaAtalho) {
-  // completo=1 (usado pelo servidor do GitHub): lê também as fontes pesadas, como o Google Cloud
-  const { dados, anterior } = await carregarTudo({ widget: params.completo !== "1", semNoticias: true, servidor: params.completo === "1" });
-  await notificarMudancas(anterior, dados);
+  // completo=1 (servidor do GitHub): lê também as respostas grandes, como AWS e Google Cloud
+  const { dados, anterior } = params.completo === "1" ? await carregarTudo({ semNoticias: true, servidor: true }) : await carregarLeve({ esforco: 2 });
+  if (anterior) await notificarMudancas(anterior, dados);
   if (typeof Script.setShortcutOutput === "function") Script.setShortcutOutput(textoParaAtalho(dados, ufEscolhida));
   Script.complete();
 
 } else if (params.widget) {
   // pré-visualização: scriptable:///run/NOME?widget=small|medium|large&foco=sefaz
-  const { dados } = await carregarTudo({ widget: true, semNoticias: true });
+  const { dados } = await carregarLeve({ esforco: 2 });
   const w = criarWidget(dados, ufEscolhida, params.widget, params.foco || "geral");
   if (params.widget === "small") await w.presentSmall();
   else if (params.widget === "large") await w.presentLarge();
@@ -3991,25 +4990,63 @@ if (config.runsInNotification) {
 
 } else {
   const webView = new WebView();
-  const estado = { aba: params.aba || "resumo", uf: ufEscolhida, ufSalva: prefs.uf || null, servico: params.servico || null };
+  const estado = { aba: params.aba || "resumo", uf: ufEscolhida, ufSalva: prefs.uf || null, servico: params.servico || null, filtro: params.filtro || null };
   let ocupado = false;
   let ultimosDados = null;
-
+  let naTela = false; // o painel (e não a tela de carregamento) já está aberto
   let rodadas = 0;
+  let aberto = true;
+
+  const naPagina = js => webView.evaluateJavaScript(js, false);
+  async function lerTela() {
+    try {
+      return JSON.parse(await naPagina("window.__estado ? JSON.stringify(window.__estado()) : 'null'") || "null");
+    } catch (e) { return null; } // página ainda carregando
+  }
+
+  // põe os dados novos na página aberta, guardando a aba, a rolagem e o que estava aberto
+  async function mostrar(dados) {
+    if (naTela) {
+      let tela = await lerTela();
+      // no meio de um toque, de uma busca ou de uma notícia aberta: espera um pouco
+      for (let i = 0; i < 8 && tela && tela.ocupado && aberto; i++) {
+        await alarme(1500).promessa;
+        tela = await lerTela();
+      }
+      if (tela && tela.ocupado) return false; // fica para a próxima rodada
+      if (tela) {
+        estado.aba = tela.aba || estado.aba;
+        if (SEFAZ.ufs.includes(tela.uf)) estado.uf = tela.uf;
+        estado.restaurar = tela;
+        estado.servico = null;
+        const pac = pacotePainel(dados, estado);
+        try {
+          if (await naPagina("window.__trocar ? window.__trocar(" + jsonSeguro(pac.dados) + "," + jsonSeguro(pac.cfg) + ") : false")) return true;
+        } catch (e) { console.error(e); }
+      }
+    }
+    await webView.loadHTML(montarHTML(dados, estado));
+    naTela = true;
+    return true;
+  }
+
+  // leitura completa ao abrir, no botão e a cada CONFIG.completaACada minutos; nas outras, a leve
   async function atualizar(auto) {
     if (ocupado) return;
     ocupado = true;
     try {
-      const semNoticias = !!auto && rodadas % Math.max(1, CONFIG.noticiasACada) !== 0;
-      const progresso = criarProgresso(p => {
-        Promise.resolve(webView.evaluateJavaScript("window.__progresso && window.__progresso(" + JSON.stringify(p) + ")", false)).catch(() => {});
-      });
-      const { dados, anterior } = await carregarTudo({ semNoticias, progresso });
-      ultimosDados = dados;
-      await notificarMudancas(anterior, dados);
-      await webView.loadHTML(montarHTML(dados, estado));
-      estado.servico = null;
-      estado.restaurar = null;
+      const completa = !auto || !ultimosDados || rodadas % Math.max(1, CONFIG.completaACada) === 0;
+      let r;
+      if (completa) {
+        if (naTela) naPagina("window.mostrarCarregando && window.mostrarCarregando()").catch(() => {});
+        const progresso = criarProgresso(p => {
+          Promise.resolve(naPagina("window.__progresso && window.__progresso(" + JSON.stringify(p) + ")")).catch(() => {});
+        });
+        r = await carregarTudo({ progresso });
+      } else r = await carregarLeve({ base: ultimosDados });
+      ultimosDados = r.dados;
+      if (r.anterior) await notificarMudancas(r.anterior, r.dados);
+      await mostrar(r.dados);
     } catch (e) {
       console.error(e);
     } finally {
@@ -4040,6 +5077,12 @@ if (config.runsInNotification) {
           prefs.alertas = Object.assign({}, prefs.alertas || {}, limpo);
           salvarJSON("config.json", prefs);
         } catch (e) { console.error(e); }
+      } else if (acao === "favoritos") {
+        try {
+          const nomes = SERVICES.map(x => x.name), f = JSON.parse(qs.d || "[]");
+          prefs.favoritos = Array.isArray(f) ? f.filter(n => nomes.includes(n)) : [];
+          salvarJSON("config.json", prefs);
+        } catch (e) { console.error(e); }
       } else if (acao === "materia") {
         const n = ultimosDados && (ultimosDados.noticias || []).find(x => x.id === qs.id);
         if (n) {
@@ -4066,24 +5109,17 @@ if (config.runsInNotification) {
     return true;
   };
 
-  await webView.loadHTML(htmlCarregando());
-  let aberto = true;
+  // abre na hora com o que está salvo (até 24 h) e atualiza por cima
+  const salvo = dadosSalvos(24);
+  if (salvo) { ultimosDados = salvo; await mostrar(salvo); }
+  else await webView.loadHTML(htmlCarregando());
   const fechado = webView.present(true).then(() => { aberto = false; });
 
-  // com o painel aberto, lê tudo de novo sozinho; guarda a aba, a rolagem e o que estava aberto
+  // com o painel aberto, lê de novo sozinho
   async function autoAtualizar() {
     if (!aberto || ocupado) return;
-    let tela = null;
-    try {
-      const r = await webView.evaluateJavaScript("window.__estado ? JSON.stringify(window.__estado()) : 'null'", false);
-      tela = JSON.parse(r || "null");
-    } catch (e) { /* página ainda carregando */ }
+    const tela = await lerTela();
     if (tela && tela.ocupado) return; // a pessoa está mexendo: tenta na próxima
-    if (tela) {
-      estado.aba = tela.aba || estado.aba;
-      if (SEFAZ.ufs.includes(tela.uf)) estado.uf = tela.uf;
-      estado.restaurar = tela;
-    }
     rodadas++;
     await atualizar(true);
   }

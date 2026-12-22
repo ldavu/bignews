@@ -44,8 +44,18 @@ Adicione um widget do Scriptable (pequeno, médio, grande ou na Tela Bloqueada) 
 | Parameter | Mostra |
 |---|---|
 | *(vazio)* | Resumo dos serviços e a SEFAZ do seu estado |
-| `SC sefaz` | Só a SEFAZ de SC (troque pela sua UF) |
+| `SC sefaz` | Só a SEFAZ de SC (troque pela sua UF); no tamanho grande, o mapa de todos os estados |
 | `servicos` | Só os serviços |
+
+A cor do fundo diz a situação: **azul** = nada fora do ar, **laranja** = SEFAZ do seu estado instável ou 5 ou mais serviços com aviso, **vermelho** = algo fora do ar, **cinza** = sem dados. No grande, cada ícone é um grupo (nuvem, bancos, Havan…): fica amarelo ou vermelho quando algo do grupo tem problema, e o toque abre o painel já nessa lista.
+
+O iOS dá pouca memória e poucos segundos a um widget. Por isso ele não lê as respostas grandes:
+
+- Das páginas de status, pede só o `status.json` (menos de 1 KB); os detalhes só quando algo muda.
+- Faz no máximo 6 downloads ao mesmo tempo e desenha em até 11 segundos com o que chegou. O que não chegou a tempo fica com o último valor.
+- AWS e Google Cloud vêm do painel ou do resumo do servidor do GitHub (`resumo.json` no ramo `estado`).
+- Se o iOS interromper uma atualização, a seguinte lê menos coisas, e o widget volta ao normal sozinho depois de 12 boas.
+- Sem internet, mostra a hora dos dados em amarelo. O cartão **Saúde do monitor**, no fim do Resumo, mostra quando cada widget rodou e quanto levou.
 
 ### Alertas
 
@@ -83,7 +93,11 @@ A automação antiga com **Abrir URLs** (`scriptable:///run/Monitor?acao=auto`) 
 
 ### Painel aberto
 
-Com o painel aberto, ele lê tudo de novo sozinho a cada 1 minuto (as notícias a cada 5 minutos), mantendo a aba, a rolagem e o que estava aberto. Se você estiver tocando na tela ou digitando, espera a próxima volta. Para mudar o intervalo, altere `autoAtualizarSeg` no `monitor.js` (0 desliga).
+O painel abre na hora com os últimos dados salvos (até 24 h) e atualiza por cima; o topo mostra "Atualizando…" e depois "Ao vivo". Aberto, ele se atualiza sozinho a cada 1 minuto: uma leitura leve por vez e uma completa, com as notícias, a cada 5. Os dados novos entram sem recarregar a página, mantendo a aba, a rolagem e o que estava aberto. Se você estiver tocando na tela ou digitando, espera a próxima volta. Para mudar o intervalo, altere `autoAtualizarSeg` no `monitor.js` (0 desliga).
+
+- **Favoritos:** a estrela no detalhe de um serviço põe ele no Resumo, com o gráfico pequeno do tempo de resposta.
+- **Tempo de resposta:** nos serviços do Brasil e na SEFAZ, o detalhe traz o gráfico das últimas 24 horas. Toque e arraste para ver a hora e o valor. As medidas do iPhone (azul) e as do servidor do GitHub (cobre) ficam separadas, porque o servidor está fora do Brasil e demora mais.
+- **SEFAZ:** os estados aparecem na posição do mapa.
 
 ### Serviços do Brasil
 
@@ -101,7 +115,7 @@ A aba **Brasil** acompanha 28 serviços que não publicam página de status: Cai
 
 ### Linha do tempo com o GitHub
 
-As linhas do tempo (serviços, Brasil e SEFAZ) juntam as leituras do próprio iPhone (app, widget, Atalhos) com as do servidor do GitHub, que verifica tudo de ~15 em ~15 min e guarda no ramo `estado` do repositório. O painel baixa esse arquivo no máximo a cada 5 min (o widget a cada 15), compactado. Leituras "sem leitura" do servidor ficam de fora, porque alguns sites (como o da Caixa) não respondem a quem está fora do Brasil. Para desligar, deixe `repositorio: ""` no `monitor.js`.
+As linhas do tempo (serviços, Brasil e SEFAZ) juntam as leituras do próprio iPhone (app, widget, Atalhos) com as do servidor do GitHub, que verifica tudo periodicamente (agendado de 15 em 15 min, mas o GitHub atrasa) e guarda no ramo `estado` do repositório. O painel baixa esse arquivo no máximo a cada 5 min. O widget usa a cópia guardada no iPhone e só baixa um resumo de cerca de 1 KB. Leituras "sem leitura" do servidor ficam de fora, porque alguns sites (como o da Caixa) não respondem a quem está fora do Brasil. Para desligar, deixe `repositorio: ""` no `monitor.js`.
 
 ### Notícias tech
 

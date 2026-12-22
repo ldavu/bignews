@@ -9,7 +9,7 @@
 // Use o mesmo nome do script para todo mundo (ex.: "Monitor").
 // ============================================================
 
-const CARREGADOR_VERSAO = 1;
+const CARREGADOR_VERSAO = 2;
 
 const ORIGEM = {
   usuario: "ldavu",
@@ -19,7 +19,9 @@ const ORIGEM = {
 
 // de quanto em quanto tempo procurar versão nova (minutos)
 const CHECAR_A_CADA = { app: 0, widget: 60, auto: 60 };
-const TIMEOUT_SEG = 6;
+// o iOS dá poucos segundos ao widget: a conferência não pode gastar o tempo da leitura
+const TIMEOUT_SEG = { app: 6, widget: 4, auto: 6 };
+const ESPERA_FALHA_MIN = 10; // sem internet: widget e automação só tentam de novo depois disso
 
 // ------------------------------------------------------------
 
@@ -51,7 +53,7 @@ function modo() {
 
 async function baixar(caminho) {
   const r = new Request(BASE + caminho + "?t=" + Date.now()); // evita o cache do GitHub
-  r.timeoutInterval = TIMEOUT_SEG;
+  r.timeoutInterval = TIMEOUT_SEG[modo()] || 6;
   r.headers = { "Cache-Control": "no-cache" };
   const txt = await r.loadString();
   const st = r.response && r.response.statusCode;
@@ -75,7 +77,11 @@ async function verificarAtualizacao(estado, forcar) {
   const intervalo = (CHECAR_A_CADA[m] || 0) * 60000;
   const temCopia = fmC.fileExists(ARQ.atual);
   if (temCopia && !forcar && Date.now() - estado.verificadoEm < intervalo) return null;
+  if (temCopia && !forcar && m !== "app" && Date.now() - (estado.falhouEm || 0) < ESPERA_FALHA_MIN * 60000) return null;
 
+  // anotado antes: vale também se o iOS interromper o widget no meio do download
+  estado.falhouEm = Date.now();
+  salvarEstado(estado);
   const info = JSON.parse(await baixar("versao.json"));
   estado.verificadoEm = Date.now();
   estado.carregadorMinimo = info.carregadorMinimo || 1;
@@ -97,9 +103,11 @@ async function verificarAtualizacao(estado, forcar) {
     estado.anterior = temCopia ? estado.versao : null;
     estado.versao = info.versao;
     estado.nova = true;
+    estado.falhouEm = 0;
     salvarEstado(estado);
     return de ? { de, para: info.versao, notas: info.notas || "" } : null;
   }
+  estado.falhouEm = 0;
   salvarEstado(estado);
   return null;
 }
