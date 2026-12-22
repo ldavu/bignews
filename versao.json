@@ -1,5 +1,5 @@
 {
-  "versao": "5.0.1",
+  "versao": "5.0.2",
   "arquivo": "monitor.js",
   "carregadorMinimo": 1,
   "notas": "Widget e painel novos. O widget ficou bem mais leve para voltar a atualizar sozinho. O painel abre na hora e atualiza sem piscar, com favoritos, mapa da SEFAZ e gráfico do tempo de resposta de cada site."

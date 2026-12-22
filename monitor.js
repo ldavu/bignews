@@ -36,7 +36,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "5.0.1";
+const VERSION = "5.0.2";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -3918,6 +3918,7 @@ const DATA = ${jsonSeguro(pac.dados)};
 const CFG = ${jsonSeguro(pac.cfg)};
 APP(DATA, CFG);
 // dados novos com o painel aberto: troca o conteúdo sem recarregar a página (não pisca)
+requestAnimationFrame(() => requestAnimationFrame(() => { window.__pintou = true; })); // só acontece com a página visível
 window.__trocar = (dados, cfg) => {
   document.getElementById("app").innerHTML = CORPO;
   document.body.style.overflow = "";
@@ -4927,6 +4928,7 @@ function clientApp(DATA, CFG) {
     abertos: [...st.abertos].map(i => servicos[i] && servicos[i].name).filter(Boolean),
     autAbertos: [...st.autAbertos], avAbertos: [...st.avAbertos],
     buscaS: $("busca-servicos").value, buscaN: $("busca-noticias").value,
+    tocou: window.__toque > 0, pintou: !!window.__pintou,
     ocupado: !!st.materia || Date.now() - window.__toque < 2500 || !!(document.activeElement && /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName))
   });
   renderResumo();
@@ -4995,10 +4997,16 @@ if (config.runsInNotification) {
   let ocupado = false;
   let ultimosDados = null;
   let naTela = false; // o painel (e não a tela de carregamento) já está aberto
+  let recargas = 0; // vezes que o painel foi carregado de novo já com a tela aberta
   let rodadas = 0;
   let aberto = true;
 
-  const naPagina = js => webView.evaluateJavaScript(js, false);
+  // a página pode não responder (carga interrompida pelo iOS): nada aqui espera para sempre
+  const comPrazo = async (promessa, ms, valor) => {
+    const p = alarme(ms);
+    try { return await Promise.race([promessa, p.promessa.then(() => valor)]); } finally { p.cancelar(); }
+  };
+  const naPagina = js => comPrazo(webView.evaluateJavaScript(js, false), 6000, null);
   async function lerTela() {
     try {
       return JSON.parse(await naPagina("window.__estado ? JSON.stringify(window.__estado()) : 'null'") || "null");
@@ -5020,13 +5028,17 @@ if (config.runsInNotification) {
         if (SEFAZ.ufs.includes(tela.uf)) estado.uf = tela.uf;
         estado.restaurar = tela;
         estado.servico = null;
-        const pac = pacotePainel(dados, estado);
+        // Troca sem recarregar só quando dá para ter certeza de que a página está aparecendo:
+        // no iPhone, uma página carregada antes de o painel abrir pode ficar toda preta.
+        const visivel = tela.pintou && (tela.tocou || recargas > 0);
+        const pac = visivel ? pacotePainel(dados, estado) : null;
         try {
-          if (await naPagina("window.__trocar ? window.__trocar(" + jsonSeguro(pac.dados) + "," + jsonSeguro(pac.cfg) + ") : false")) return true;
+          if (visivel && await naPagina("window.__trocar ? window.__trocar(" + jsonSeguro(pac.dados) + "," + jsonSeguro(pac.cfg) + ") : false")) return true;
         } catch (e) { console.error(e); }
       }
     }
-    await webView.loadHTML(montarHTML(dados, estado));
+    await comPrazo(webView.loadHTML(montarHTML(dados, estado)), 15000);
+    if (naTela) recargas++;
     naTela = true;
     return true;
   }
@@ -5110,11 +5122,17 @@ if (config.runsInNotification) {
     return true;
   };
 
-  // abre na hora com o que está salvo (até 24 h) e atualiza por cima
-  const salvo = dadosSalvos(24);
-  if (salvo) { ultimosDados = salvo; await mostrar(salvo); }
-  else await webView.loadHTML(htmlCarregando());
+  // A tela abre com uma página leve e só depois recebe o painel. Na 5.0.1 o painel era
+  // carregado antes de a tela existir e, no iPhone, ficou todo preto.
+  await webView.loadHTML(htmlCarregando());
   const fechado = webView.present(true).then(() => { aberto = false; });
+  // mostra logo o que está salvo (até 24 h) e atualiza por cima
+  const salvo = dadosSalvos(24);
+  if (salvo) {
+    ultimosDados = salvo;
+    await alarme(600).promessa; // fim da animação de abertura
+    try { await mostrar(salvo); } catch (e) { console.error(e); }
+  }
 
   // com o painel aberto, lê de novo sozinho
   async function autoAtualizar() {
