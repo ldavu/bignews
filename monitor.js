@@ -36,7 +36,7 @@
 // ============================================================
 
 const APP_NAME = "Monitor de Serviços";
-const VERSION = "5.0.0";
+const VERSION = "5.0.1";
 
 // ------------------------------------------------------------
 // CONFIGURAÇÕES
@@ -3306,19 +3306,20 @@ function widgetTelaBloqueada(w, familia, r) {
     txt(w, (r.grav >= 2 ? "⚠ " : "✓ ") + r.manchete + (r.sefazNivel >= 2 ? "" : " · SEFAZ " + r.uf + " " + r.sefazTexto.toLowerCase()), Font.mediumSystemFont(12));
     return;
   }
-  const prob = r.cont[3] + (r.sefazNivel >= 2 ? 1 : 0);
   if (familia === "accessoryCircular") {
+    const fora = r.cont[3] + (r.sefazNivel === 3 ? 1 : 0), instavel = !fora && r.sefazNivel === 2;
     w.addAccessoryWidgetBackground = true;
     w.setPadding(0, 0, 0, 0);
     w.addSpacer();
     const l = w.addStack();
     l.addSpacer();
-    anel(l, [[r.cont[1], "#FFFFFF"], [r.cont[2] + r.cont[3] + r.cont[0], "#FFFFFF", 0.35]], 56, 6, prob || r.cont[1], prob ? "FORA" : "OK");
+    anel(l, [[r.cont[1], "#FFFFFF"], [r.cont[2] + r.cont[3] + r.cont[0], "#FFFFFF", 0.35]], 56, 6, fora || (instavel ? "!" : r.cont[1]), fora ? "FORA" : instavel ? "SEFAZ" : "OK");
     l.addSpacer();
     w.addSpacer();
     return;
   }
   // accessoryRectangular
+  w.setPadding(0, 0, 0, 0);
   const t1 = faixa(w);
   simbolo(t1, r.grav >= 2 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill", 12, "#FFFFFF");
   t1.addSpacer(4);
@@ -4058,7 +4059,7 @@ function clientApp(DATA, CFG) {
     if (todos.length < 2) return `<div class="small">O gráfico começa a aparecer depois de algumas leituras.</div>`;
     // fonte que só dá segundos inteiros: sem nada acima do mínimo, a linha seria só um serrote
     if (opts.minimo && todos.every(p => p[1] <= opts.minimo)) return `<div class="small">✓ Respondeu em até ${esc(msTexto(opts.minimo).replace(",0", ""))} nas ${todos.length} leituras das últimas 24 h.</div>`;
-    const W = Math.min(window.innerWidth, 620) - 66, H = 142, ESQ = 34, BAIXO = 20, TOPO = 8;
+    const W = Math.min(window.innerWidth, 620) - 66, H = 142, ESQ = 44, BAIXO = 20, TOPO = 8;
     const t1 = agoraMin(), t0 = t1 - 1440;
     const max = tetoBonito(Math.max(...todos.map(p => p[1])));
     const x = t => ESQ + (t - t0) / 1440 * (W - ESQ - 8), y = v => TOPO + (1 - v / max) * (H - TOPO - BAIXO);
